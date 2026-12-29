@@ -1,16 +1,24 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! True native Tinydroid Manager (pure Rust + Win32 GDI, ZERO Edge / Chrome / WebView2).
-//! - Runs both a native Win32 live-preview window AND the HTTP dashboard (`http://127.0.0.1:18080`).
-//! - `--server` (or `--headless`): run only the HTTP server without opening a native window.
-//! - `--port <PORT>`: override HTTP port (default 18080).
-//! - Auto-detects `tinydroid.exe` or the newest `tinydroid-v*.exe` in the same folder.
+//! Features:
+//! - Live previews via fast raw `/thumb` (BGRA), DPI-scaled dark Win32 UI, vertical scroll
+//! - Simultaneous HTTP dashboard (`http://127.0.0.1:18080`) or `--server` (web-only)
+//! - Partial (NTFS hardlinked APKs, fresh accounts) & Full instance cloning
+//! - Named snapshots (create / restore / delete)
+//! - Persistent `instances.json` profiles (custom label, proxy, extraArgs, autoRestart watchdog)
+//! - Bulk actions (`Show All`, `Hide All`, `Stop All`) and log tail viewer
+mod config;
+mod storage;
+
+use config::Profile;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use storage::CloneMode;
 
 const DEFAULT_PORT: u16 = 18080;
 const MCP_START: u16 = 18100;
@@ -49,28 +57,64 @@ impl Default for InstanceInfo {
 
 struct Instance {
     id: String,
+    label: String,
     mcp_port: u16,
     adb_port: u16,
     data_dir: String,
+    proxy: String,
+    extra_args: String,
+    auto_restart: bool,
+    notes: String,
     external: bool,
     child: Option<Child>,
     info: InstanceInfo,
     thumb: Option<Thumb>,
+    fail_count: u32,
+    snap_count: usize,
 }
 
 struct State {
     bin: PathBuf,
     data_root: PathBuf,
     instances: BTreeMap<String, Instance>,
+    profiles: BTreeMap<String, Profile>,
+}
+
+impl State {
+    fn persist_profiles(&mut self) {
+        for inst in self.instances.values() {
+            if inst.external {
+                continue;
+            }
+            self.profiles.insert(
+                inst.id.clone(),
+                Profile {
+                    id: inst.id.clone(),
+                    label: inst.label.clone(),
+                    mcp_port: inst.mcp_port,
+                    adb_port: inst.adb_port,
+                    data_dir: inst.data_dir.clone(),
+                    proxy: inst.proxy.clone(),
+                    extra_args: inst.extra_args.clone(),
+                    auto_restart: inst.auto_restart,
+                    notes: inst.notes.clone(),
+                },
+            );
+        }
+        config::save(&self.data_root, &self.profiles);
+    }
 }
 
 #[derive(Clone)]
 struct CardSnapshot {
     id: String,
+    label: String,
     mcp_port: u16,
     adb_port: u16,
     online: bool,
     hidden: bool,
+    auto_restart: bool,
+    snap_count: usize,
     rss_kb: u64,
     java_heap_kb: u64,
     package: String,
@@ -184,17 +228,13 @@ fn fetch_thumb(port: u16) -> Option<Thumb> {
     if w == 0 || h == 0 || body.len() < 8 + need {
         return None;
     }
-    Some(Thumb {
-        w,
-        h,
-        bgra: body[8..8 + need].to_vec(),
-    })
+    Some(Thumb { w, h, bgra: body[8..8 + need].to_vec() })
 }
 
 fn json_str_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":\"");
+    let needle = format!("\"{key}\":");
     let start = json.find(&needle)? + needle.len();
-    let rest = &json[start..];
+    let rest = json[start..].trim_start().strip_prefix('"')?;
     let mut out = String::new();
     let mut chars = rest.chars();
     while let Some(c) = chars.next() {
@@ -247,25 +287,19 @@ fn json_escape(s: &str) -> String {
             '\\' => o.push_str("\\\\"),
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
             _ => o.push(c),
         }
     }
     o
 }
 
-fn spawn_instance(state: &Arc<Mutex<State>>, apk: Option<String>) -> Result<(String, u16, u16, u32), String> {
-    let mut st = state.lock().unwrap();
-    let used_mcp: Vec<u16> = st.instances.values().map(|i| i.mcp_port).collect();
-    let used_adb: Vec<u16> = st.instances.values().map(|i| i.adb_port).filter(|&p| p > 0).collect();
-    let mcp_port = next_free_port(&used_mcp, MCP_START, 1);
-    let adb_port = next_free_port(&used_adb, ADB_START, 2);
-    let id = format!("inst-{mcp_port}");
-    let data_dir = st.data_root.join(&id);
-    let _ = std::fs::create_dir_all(&data_dir);
-    let mut cmd = Command::new(&st.bin);
+fn spawn_process(bin: &Path, data_dir: &str, adb_port: u16, mcp_port: u16, proxy: &str, extra_args: &str, apk: Option<&str>) -> Result<Child, String> {
+    let _ = std::fs::create_dir_all(data_dir);
+    let mut cmd = Command::new(bin);
     cmd.args([
         "--data",
-        &data_dir.to_string_lossy(),
+        data_dir,
         "--adb",
         &adb_port.to_string(),
         "--mcp",
@@ -273,26 +307,121 @@ fn spawn_instance(state: &Arc<Mutex<State>>, apk: Option<String>) -> Result<(Str
         "--tray",
         "--no-stats",
     ]);
-    if let Some(a) = &apk {
+    if !proxy.trim().is_empty() {
+        cmd.args(["--proxy", proxy.trim()]);
+    }
+    for tok in extra_args.split_whitespace() {
+        cmd.arg(tok);
+    }
+    if let Some(a) = apk.filter(|s| !s.trim().is_empty()) {
         cmd.args(["--app", a]);
     }
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    cmd.spawn().map_err(|e| e.to_string())
+}
+
+fn spawn_instance(
+    state: &Arc<Mutex<State>>,
+    apk: Option<String>,
+    label: Option<String>,
+    proxy: Option<String>,
+    extra_args: Option<String>,
+    auto_restart: bool,
+    forced_data_dir: Option<PathBuf>,
+) -> Result<(String, u16, u16, u32), String> {
+    let mut st = state.lock().unwrap();
+    let used_mcp: Vec<u16> = st.instances.values().map(|i| i.mcp_port).collect();
+    let used_adb: Vec<u16> = st.instances.values().map(|i| i.adb_port).filter(|&p| p > 0).collect();
+    let mcp_port = next_free_port(&used_mcp, MCP_START, 1);
+    let adb_port = next_free_port(&used_adb, ADB_START, 2);
+    let id = format!("inst-{mcp_port}");
+    let data_dir = forced_data_dir
+        .unwrap_or_else(|| st.data_root.join(&id))
+        .to_string_lossy()
+        .into_owned();
+    let proxy = proxy.unwrap_or_default();
+    let extra_args = extra_args.unwrap_or_default();
+    let label = label.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| id.clone());
+    let child = spawn_process(&st.bin, &data_dir, adb_port, mcp_port, &proxy, &extra_args, apk.as_deref())?;
     let pid = child.id();
+    let snap_count = storage::list_snapshots(&st.data_root, &id).len();
     st.instances.insert(
         id.clone(),
         Instance {
             id: id.clone(),
+            label,
             mcp_port,
             adb_port,
-            data_dir: data_dir.to_string_lossy().into_owned(),
+            data_dir,
+            proxy,
+            extra_args,
+            auto_restart,
+            notes: String::new(),
             external: false,
             child: Some(child),
             info: InstanceInfo::default(),
             thumb: None,
+            fail_count: 0,
+            snap_count,
         },
     );
+    st.persist_profiles();
     Ok((id, mcp_port, adb_port, pid))
+}
+
+fn clone_and_start(state: &Arc<Mutex<State>>, src_id: &str, mode: CloneMode, label: Option<String>) -> Result<(String, u16, u16, u32), String> {
+    let (src_data, src_proxy, src_extra, src_label, dst_data, mcp_port, adb_port, new_id) = {
+        let st = state.lock().unwrap();
+        let src = st.instances.get(src_id).ok_or_else(|| "unknown instance".to_string())?;
+        if src.external || src.data_dir.starts_with('(') {
+            return Err("cannot clone external instance (unknown data dir)".into());
+        }
+        let used_mcp: Vec<u16> = st.instances.values().map(|i| i.mcp_port).collect();
+        let used_adb: Vec<u16> = st.instances.values().map(|i| i.adb_port).filter(|&p| p > 0).collect();
+        let mcp_port = next_free_port(&used_mcp, MCP_START, 1);
+        let adb_port = next_free_port(&used_adb, ADB_START, 2);
+        let new_id = format!("inst-{mcp_port}");
+        let dst_data = st.data_root.join(&new_id);
+        (
+            PathBuf::from(&src.data_dir),
+            src.proxy.clone(),
+            src.extra_args.clone(),
+            src.label.clone(),
+            dst_data,
+            mcp_port,
+            adb_port,
+            new_id,
+        )
+    };
+    storage::clone_instance(&src_data, &dst_data, mode)?;
+    let new_label = label.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
+        format!("{} ({})", src_label, if mode == CloneMode::Partial { "konto" } else { "kopia" })
+    });
+    let mut st = state.lock().unwrap();
+    let child = spawn_process(&st.bin, &dst_data.to_string_lossy(), adb_port, mcp_port, &src_proxy, &src_extra, None)?;
+    let pid = child.id();
+    st.instances.insert(
+        new_id.clone(),
+        Instance {
+            id: new_id.clone(),
+            label: new_label,
+            mcp_port,
+            adb_port,
+            data_dir: dst_data.to_string_lossy().into_owned(),
+            proxy: src_proxy,
+            extra_args: src_extra,
+            auto_restart: false,
+            notes: String::new(),
+            external: false,
+            child: Some(child),
+            info: InstanceInfo::default(),
+            thumb: None,
+            fail_count: 0,
+            snap_count: 0,
+        },
+    );
+    st.persist_profiles();
+    Ok((new_id, mcp_port, adb_port, pid))
 }
 
 fn stop_all_instances(state: &Arc<Mutex<State>>) {
@@ -316,7 +445,6 @@ fn stop_all_instances(state: &Arc<Mutex<State>>) {
     }
 }
 
-/// Background discovery thread: scans ports in parallel and NEVER holds `Mutex<State>` during I/O.
 fn start_discovery_thread(state: Arc<Mutex<State>>, mgr_port: u16) {
     std::thread::spawn(move || loop {
         let known: Vec<u16> = {
@@ -331,7 +459,6 @@ fn start_discovery_thread(state: Arc<Mutex<State>>, mgr_port: u16) {
                 }
             }
         }
-        // Scan in small parallel batches so discovery finishes in ~150 ms instead of 8 seconds.
         let mut found = vec![];
         for batch in candidates.chunks(16) {
             let handles: Vec<_> = batch
@@ -361,14 +488,21 @@ fn start_discovery_thread(state: Arc<Mutex<State>>, mgr_port: u16) {
                 st.instances.insert(
                     id.clone(),
                     Instance {
-                        id,
+                        id: id.clone(),
+                        label: id,
                         mcp_port: p,
                         adb_port: 0,
                         data_dir: "(external)".into(),
+                        proxy: String::new(),
+                        extra_args: String::new(),
+                        auto_restart: false,
+                        notes: String::new(),
                         external: true,
                         child: None,
                         info: InstanceInfo::default(),
                         thumb: None,
+                        fail_count: 0,
+                        snap_count: 0,
                     },
                 );
             }
@@ -377,21 +511,35 @@ fn start_discovery_thread(state: Arc<Mutex<State>>, mgr_port: u16) {
     });
 }
 
-/// Background poller thread: refreshes cached info & raw `/thumb` without blocking HTTP handlers.
 fn start_poller_thread(state: Arc<Mutex<State>>) {
     std::thread::spawn(move || loop {
-        let targets: Vec<(String, u16, bool)> = {
+        let targets: Vec<(String, u16, bool, bool)> = {
             let mut st = state.lock().unwrap();
-            st.instances.retain(|_, inst| match &mut inst.child {
-                Some(c) => matches!(c.try_wait(), Ok(None)),
-                None => true,
-            });
+            let bin = st.bin.clone();
+            let mut dead_no_restart = vec![];
+            for (id, inst) in st.instances.iter_mut() {
+                if let Some(c) = &mut inst.child {
+                    if let Ok(Some(_)) = c.try_wait() {
+                        if inst.auto_restart {
+                            if let Ok(new_child) = spawn_process(&bin, &inst.data_dir, inst.adb_port, inst.mcp_port, &inst.proxy, &inst.extra_args, None) {
+                                inst.child = Some(new_child);
+                                inst.fail_count = 0;
+                            }
+                        } else {
+                            dead_no_restart.push(id.clone());
+                        }
+                    }
+                }
+            }
+            for id in dead_no_restart {
+                st.instances.remove(&id);
+            }
             st.instances
                 .values()
-                .map(|i| (i.id.clone(), i.mcp_port, i.external))
+                .map(|i| (i.id.clone(), i.mcp_port, i.external, i.auto_restart))
                 .collect()
         };
-        for (id, port, external) in targets {
+        for (id, port, external, auto_restart) in targets {
             let mut info = InstanceInfo::default();
             if let Some(resp) = mcp_call(port, "get_screen_info", 500) {
                 if let Some(txt) = json_str_field(&resp, "text") {
@@ -407,13 +555,31 @@ fn start_poller_thread(state: Arc<Mutex<State>>) {
             }
             let thumb = if info.online { fetch_thumb(port) } else { None };
             let mut st = state.lock().unwrap();
+            let data_root = st.data_root.clone();
+            let bin = st.bin.clone();
             if !info.online && external {
                 st.instances.remove(&id);
             } else if let Some(inst) = st.instances.get_mut(&id) {
+                if info.online {
+                    inst.fail_count = 0;
+                } else {
+                    inst.fail_count += 1;
+                    // Watchdog: restart unresponsive managed instance after 6 failed polls (~6 s)
+                    if auto_restart && !external && inst.fail_count >= 6 {
+                        if let Some(mut c) = inst.child.take() {
+                            let _ = c.kill();
+                        }
+                        if let Ok(new_child) = spawn_process(&bin, &inst.data_dir, inst.adb_port, inst.mcp_port, &inst.proxy, &inst.extra_args, None) {
+                            inst.child = Some(new_child);
+                        }
+                        inst.fail_count = 0;
+                    }
+                }
                 inst.info = info;
                 if thumb.is_some() {
                     inst.thumb = thumb;
                 }
+                inst.snap_count = storage::list_snapshots(&data_root, &id).len();
             }
         }
         std::thread::sleep(Duration::from_millis(900));
@@ -441,14 +607,13 @@ fn handle_http(mut s: TcpStream, state: Arc<Mutex<State>>) {
     let mut req_parts = head.lines().next().unwrap_or("").split_whitespace();
     let method = req_parts.next().unwrap_or("");
     let full_path = req_parts.next().unwrap_or("");
-    let path = full_path.split('?').next().unwrap_or(full_path);
+    let (path, query) = full_path.split_once('?').unwrap_or((full_path, ""));
 
     if method == "GET" && path == "/" {
         send_http(s, "200 OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes());
         return;
     }
 
-    // Instant non-blocking read from cache (< 1 ms)
     if method == "GET" && path == "/api/instances" {
         let st = state.lock().unwrap();
         let items: Vec<String> = st
@@ -456,11 +621,17 @@ fn handle_http(mut s: TcpStream, state: Arc<Mutex<State>>) {
             .values()
             .map(|i| {
                 format!(
-                    "{{\"id\":\"{}\",\"mcpPort\":{},\"adbPort\":{},\"dataDir\":\"{}\",\"external\":{},\"online\":{},\"info\":{}}}",
+                    "{{\"id\":\"{}\",\"label\":\"{}\",\"mcpPort\":{},\"adbPort\":{},\"dataDir\":\"{}\",\"proxy\":\"{}\",\"extraArgs\":\"{}\",\"autoRestart\":{},\"notes\":\"{}\",\"snapCount\":{},\"external\":{},\"online\":{},\"info\":{}}}",
                     json_escape(&i.id),
+                    json_escape(&i.label),
                     i.mcp_port,
                     i.adb_port,
                     json_escape(&i.data_dir),
+                    json_escape(&i.proxy),
+                    json_escape(&i.extra_args),
+                    i.auto_restart,
+                    json_escape(&i.notes),
+                    i.snap_count,
                     i.external,
                     i.info.online,
                     i.info.raw_json
@@ -479,12 +650,14 @@ fn handle_http(mut s: TcpStream, state: Arc<Mutex<State>>) {
     }
 
     if method == "POST" && path == "/api/instances" {
-        let apk = json_str_field(body, "apk").filter(|x| !x.is_empty());
-        match spawn_instance(&state, apk) {
+        let apk = json_str_field(body, "apk");
+        let label = json_str_field(body, "label");
+        let proxy = json_str_field(body, "proxy");
+        let extra = json_str_field(body, "extraArgs");
+        let auto_restart = json_bool_field(body, "autoRestart").unwrap_or(false);
+        match spawn_instance(&state, apk, label, proxy, extra, auto_restart, None) {
             Ok((id, mcp_port, adb_port, pid)) => {
-                let out = format!(
-                    "{{\"id\":\"{id}\",\"mcpPort\":{mcp_port},\"adbPort\":{adb_port},\"pid\":{pid}}}"
-                );
+                let out = format!("{{\"id\":\"{id}\",\"mcpPort\":{mcp_port},\"adbPort\":{adb_port},\"pid\":{pid}}}");
                 send_http(s, "201 Created", "application/json", out.as_bytes());
             }
             Err(e) => {
@@ -495,8 +668,175 @@ fn handle_http(mut s: TcpStream, state: Arc<Mutex<State>>) {
         return;
     }
 
+    if method == "POST" && path == "/api/instances/bulk" {
+        let act = json_str_field(body, "action").unwrap_or_default();
+        if act == "stop_all" {
+            stop_all_instances(&state);
+        } else if act == "show_all" || act == "hide_all" {
+            let tool = if act == "show_all" { "show_window" } else { "hide_window" };
+            let ports: Vec<u16> = {
+                let mut st = state.lock().unwrap();
+                let hide = act == "hide_all";
+                for i in st.instances.values_mut() {
+                    i.info.hidden = hide;
+                }
+                st.instances.values().map(|i| i.mcp_port).collect()
+            };
+            for p in ports {
+                let _ = mcp_call(p, tool, 500);
+            }
+        }
+        send_http(s, "200 OK", "application/json", br#"{"ok":true}"#);
+        return;
+    }
+
     if let Some(rest) = path.strip_prefix("/api/instances/") {
-        if let Some((id, action)) = rest.split_once('/') {
+        let segs: Vec<&str> = rest.split('/').collect();
+        if segs.len() >= 2 {
+            let id = segs[0];
+            let action = segs[1];
+
+            if method == "GET" && action == "snapshots" {
+                let snaps = {
+                    let st = state.lock().unwrap();
+                    storage::list_snapshots(&st.data_root, id)
+                };
+                let items: Vec<String> = snaps
+                    .iter()
+                    .map(|sn| {
+                        format!(
+                            "{{\"name\":\"{}\",\"sizeBytes\":{},\"createdUnix\":{}}}",
+                            json_escape(&sn.name),
+                            sn.size_bytes,
+                            sn.created_unix
+                        )
+                    })
+                    .collect();
+                send_http(s, "200 OK", "application/json", format!("{{\"snapshots\":[{}]}}", items.join(",")).as_bytes());
+                return;
+            }
+
+            if method == "POST" && action == "snapshots" && segs.len() == 2 {
+                let name = json_str_field(body, "name").unwrap_or_default();
+                let (data_root, data_dir, mcp_port) = {
+                    let st = state.lock().unwrap();
+                    let Some(inst) = st.instances.get(id) else {
+                        send_http(s, "404 Not Found", "application/json", br#"{"error":"unknown instance"}"#);
+                        return;
+                    };
+                    (st.data_root.clone(), PathBuf::from(&inst.data_dir), inst.mcp_port)
+                };
+                let _ = mcp_call(mcp_port, "quit", 600);
+                std::thread::sleep(Duration::from_millis(250));
+                let res = storage::create_snapshot(&data_root, id, &data_dir, &name);
+                // Restart instance automatically after taking consistent snapshot
+                {
+                    let mut st = state.lock().unwrap();
+                    let bin = st.bin.clone();
+                    if let Some(inst) = st.instances.get_mut(id) {
+                        if let Ok(c) = spawn_process(&bin, &inst.data_dir, inst.adb_port, inst.mcp_port, &inst.proxy, &inst.extra_args, None) {
+                            inst.child = Some(c);
+                        }
+                        inst.snap_count = storage::list_snapshots(&data_root, id).len();
+                    }
+                }
+                match res {
+                    Ok(sn) => send_http(s, "201 Created", "application/json", format!("{{\"name\":\"{}\"}}", json_escape(&sn)).as_bytes()),
+                    Err(e) => send_http(s, "500 Internal Server Error", "application/json", format!("{{\"error\":\"{}\"}}", json_escape(&e)).as_bytes()),
+                }
+                return;
+            }
+
+            if method == "POST" && action == "snapshots" && segs.len() == 4 && segs[3] == "restore" {
+                let name = segs[2];
+                let (data_root, data_dir, mcp_port) = {
+                    let st = state.lock().unwrap();
+                    let Some(inst) = st.instances.get(id) else {
+                        send_http(s, "404 Not Found", "application/json", br#"{"error":"unknown instance"}"#);
+                        return;
+                    };
+                    (st.data_root.clone(), PathBuf::from(&inst.data_dir), inst.mcp_port)
+                };
+                let _ = mcp_call(mcp_port, "quit", 600);
+                std::thread::sleep(Duration::from_millis(300));
+                let res = storage::restore_snapshot(&data_root, id, &data_dir, name);
+                {
+                    let mut st = state.lock().unwrap();
+                    let bin = st.bin.clone();
+                    if let Some(inst) = st.instances.get_mut(id) {
+                        if let Some(mut c) = inst.child.take() {
+                            let _ = c.kill();
+                        }
+                        if let Ok(c) = spawn_process(&bin, &inst.data_dir, inst.adb_port, inst.mcp_port, &inst.proxy, &inst.extra_args, None) {
+                            inst.child = Some(c);
+                        }
+                    }
+                }
+                match res {
+                    Ok(()) => send_http(s, "200 OK", "application/json", br#"{"ok":true}"#),
+                    Err(e) => send_http(s, "500 Internal Server Error", "application/json", format!("{{\"error\":\"{}\"}}", json_escape(&e)).as_bytes()),
+                }
+                return;
+            }
+
+            if method == "DELETE" && action == "snapshots" && segs.len() == 3 {
+                let data_root = state.lock().unwrap().data_root.clone();
+                match storage::delete_snapshot(&data_root, id, segs[2]) {
+                    Ok(()) => send_http(s, "200 OK", "application/json", br#"{"ok":true}"#),
+                    Err(e) => send_http(s, "404 Not Found", "application/json", format!("{{\"error\":\"{}\"}}", json_escape(&e)).as_bytes()),
+                }
+                return;
+            }
+
+            if method == "GET" && action == "log" {
+                let lines = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("lines="))
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(120)
+                    .clamp(10, 1000);
+                let data_dir = {
+                    let st = state.lock().unwrap();
+                    st.instances.get(id).map(|i| PathBuf::from(&i.data_dir))
+                };
+                let txt = data_dir.map(|d| storage::read_log_tail(&d, lines)).unwrap_or_default();
+                send_http(s, "200 OK", "text/plain; charset=utf-8", txt.as_bytes());
+                return;
+            }
+
+            if method == "POST" && action == "clone" {
+                let mode = if json_str_field(body, "mode").as_deref() == Some("full") {
+                    CloneMode::Full
+                } else {
+                    CloneMode::Partial
+                };
+                let label = json_str_field(body, "label");
+                match clone_and_start(&state, id, mode, label) {
+                    Ok((nid, mcp_port, adb_port, pid)) => {
+                        let out = format!("{{\"id\":\"{nid}\",\"mcpPort\":{mcp_port},\"adbPort\":{adb_port},\"pid\":{pid}}}");
+                        send_http(s, "201 Created", "application/json", out.as_bytes());
+                    }
+                    Err(e) => send_http(s, "500 Internal Server Error", "application/json", format!("{{\"error\":\"{}\"}}", json_escape(&e)).as_bytes()),
+                }
+                return;
+            }
+
+            if method == "POST" && action == "config" {
+                let mut st = state.lock().unwrap();
+                let Some(inst) = st.instances.get_mut(id) else {
+                    send_http(s, "404 Not Found", "application/json", br#"{"error":"unknown instance"}"#);
+                    return;
+                };
+                if let Some(v) = json_str_field(body, "label") { inst.label = v; }
+                if let Some(v) = json_str_field(body, "proxy") { inst.proxy = v; }
+                if let Some(v) = json_str_field(body, "extraArgs") { inst.extra_args = v; }
+                if let Some(v) = json_bool_field(body, "autoRestart") { inst.auto_restart = v; }
+                if let Some(v) = json_str_field(body, "notes") { inst.notes = v; }
+                st.persist_profiles();
+                send_http(s, "200 OK", "application/json", br#"{"ok":true}"#);
+                return;
+            }
+
             let mcp_port = {
                 let st = state.lock().unwrap();
                 st.instances.get(id).map(|i| i.mcp_port)
@@ -520,7 +860,6 @@ fn handle_http(mut s: TcpStream, state: Arc<Mutex<State>>) {
             if method == "POST" && matches!(action, "show" | "hide" | "toggle") {
                 let tool = format!("{action}_window");
                 let _ = mcp_call(port, &tool, 800);
-                // Optimistically update cached `hidden` flag so UI updates immediately
                 let mut st = state.lock().unwrap();
                 if let Some(inst) = st.instances.get_mut(id) {
                     let new_hidden = match action {
@@ -571,9 +910,7 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
     let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
     for chunk in bytes.chunks(4) {
-        if chunk.len() < 2 {
-            break;
-        }
+        if chunk.len() < 2 { break; }
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push(((a << 2) | (b >> 4)) as u8);
@@ -598,109 +935,38 @@ fn start_http_server(state: Arc<Mutex<State>>, port: u16) {
     }
 }
 
-// =====================================================================
-// True native Win32 + GDI GUI (zero Edge, zero WebView2, ~4 MB RAM)
-// =====================================================================
 #[cfg(windows)]
 mod gui {
     use super::*;
     use std::ptr::{null, null_mut};
 
     type H = isize;
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct Rect {
-        l: i32,
-        t: i32,
-        r: i32,
-        b: i32,
-    }
-    impl Rect {
-        fn hit(&self, x: i32, y: i32) -> bool {
-            x >= self.l && x <= self.r && y >= self.t && y <= self.b
-        }
-    }
-    #[repr(C)]
-    #[derive(Default)]
-    struct Pt {
-        x: i32,
-        y: i32,
-    }
-    #[repr(C)]
-    #[derive(Default)]
-    struct Msg {
-        hwnd: H,
-        msg: u32,
-        w: usize,
-        l: isize,
-        time: u32,
-        pt: Pt,
-    }
+    #[repr(C)] #[derive(Clone, Copy, Default)]
+    struct Rect { l: i32, t: i32, r: i32, b: i32 }
+    impl Rect { fn hit(&self, x: i32, y: i32) -> bool { x >= self.l && x <= self.r && y >= self.t && y <= self.b } }
+    #[repr(C)] #[derive(Default)] struct Pt { x: i32, y: i32 }
+    #[repr(C)] #[derive(Default)] struct Msg { hwnd: H, msg: u32, w: usize, l: isize, time: u32, pt: Pt }
     #[repr(C)]
     struct WndClassW {
-        size: u32,
-        style: u32,
+        size: u32, style: u32,
         proc_fn: unsafe extern "system" fn(H, u32, usize, isize) -> isize,
-        cx: i32,
-        wx: i32,
-        inst: H,
-        icon: H,
-        cursor: H,
-        back: H,
-        menu: *const u16,
-        class_name: *const u16,
-        small_icon: H,
+        cx: i32, wx: i32, inst: H, icon: H, cursor: H, back: H,
+        menu: *const u16, class_name: *const u16, small_icon: H,
     }
-    #[repr(C)]
-    struct PaintStruct {
-        hdc: H,
-        erase: i32,
-        rc: Rect,
-        restore: i32,
-        inc: i32,
-        rgb: [u8; 32],
-    }
+    #[repr(C)] struct PaintStruct { hdc: H, erase: i32, rc: Rect, restore: i32, inc: i32, rgb: [u8; 32] }
+    #[repr(C)] struct ScrollInfo { cb_size: u32, f_mask: u32, n_min: i32, n_max: i32, n_page: u32, n_pos: i32, n_track_pos: i32 }
     #[repr(C)]
     struct BitmapInfoHeader {
-        bi_size: u32,
-        bi_width: i32,
-        bi_height: i32,
-        bi_planes: u16,
-        bi_bit_count: u16,
-        bi_compression: u32,
-        bi_size_image: u32,
-        bi_xppm: i32,
-        bi_yppm: i32,
-        bi_clr_used: u32,
-        bi_clr_important: u32,
+        bi_size: u32, bi_width: i32, bi_height: i32, bi_planes: u16, bi_bit_count: u16,
+        bi_compression: u32, bi_size_image: u32, bi_xppm: i32, bi_yppm: i32, bi_clr_used: u32, bi_clr_important: u32,
     }
-    #[repr(C)]
-    struct BitmapInfo {
-        header: BitmapInfoHeader,
-        colors: [u32; 1],
-    }
+    #[repr(C)] struct BitmapInfo { header: BitmapInfoHeader, colors: [u32; 1] }
 
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetModuleHandleW(name: *const u16) -> H;
-    }
+    #[link(name = "kernel32")] extern "system" { fn GetModuleHandleW(name: *const u16) -> H; }
     #[link(name = "user32")]
     extern "system" {
         fn RegisterClassExW(c: *const WndClassW) -> u16;
-        fn CreateWindowExW(
-            ex: u32,
-            cls: *const u16,
-            title: *const u16,
-            style: u32,
-            x: i32,
-            y: i32,
-            w: i32,
-            h: i32,
-            parent: H,
-            menu: H,
-            inst: H,
-            param: isize,
-        ) -> H;
+        fn CreateWindowExW(ex: u32, cls: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: H, menu: H, inst: H, param: isize) -> H;
         fn DefWindowProcW(w: H, m: u32, a: usize, b: isize) -> isize;
         fn GetMessageW(m: *mut Msg, w: H, min: u32, max: u32) -> i32;
         fn TranslateMessage(m: *const Msg) -> i32;
@@ -722,16 +988,6 @@ mod gui {
         fn GetDpiForWindow(w: H) -> u32;
         fn SetScrollInfo(w: H, bar: i32, info: *const ScrollInfo, redraw: i32) -> i32;
     }
-    #[repr(C)]
-    struct ScrollInfo {
-        cb_size: u32,
-        f_mask: u32,
-        n_min: i32,
-        n_max: i32,
-        n_page: u32,
-        n_pos: i32,
-        n_track_pos: i32,
-    }
     #[link(name = "gdi32")]
     extern "system" {
         fn CreateSolidBrush(c: u32) -> H;
@@ -743,49 +999,15 @@ mod gui {
         fn DeleteDC(hdc: H) -> i32;
         fn SetBkMode(hdc: H, mode: i32) -> i32;
         fn SetTextColor(hdc: H, c: u32) -> u32;
-        fn CreateFontW(
-            h: i32,
-            w: i32,
-            esc: i32,
-            ori: i32,
-            wt: i32,
-            it: u32,
-            ul: u32,
-            so: u32,
-            cs: u32,
-            op: u32,
-            cp: u32,
-            q: u32,
-            pf: u32,
-            face: *const u16,
-        ) -> H;
+        fn CreateFontW(h: i32, w: i32, esc: i32, ori: i32, wt: i32, it: u32, ul: u32, so: u32, cs: u32, op: u32, cp: u32, q: u32, pf: u32, face: *const u16) -> H;
         fn SetStretchBltMode(hdc: H, mode: i32) -> i32;
-        fn StretchDIBits(
-            hdc: H,
-            dx: i32,
-            dy: i32,
-            dw: i32,
-            dh: i32,
-            sx: i32,
-            sy: i32,
-            sw: i32,
-            sh: i32,
-            bits: *const u8,
-            info: *const BitmapInfo,
-            usage: u32,
-            rop: u32,
-        ) -> i32;
+        fn StretchDIBits(hdc: H, dx: i32, dy: i32, dw: i32, dh: i32, sx: i32, sy: i32, sw: i32, sh: i32, bits: *const u8, info: *const BitmapInfo, usage: u32, rop: u32) -> i32;
     }
     #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmSetWindowAttribute(w: H, attr: u32, val: *const i32, size: u32) -> i32;
-    }
+    extern "system" { fn DwmSetWindowAttribute(w: H, attr: u32, val: *const i32, size: u32) -> i32; }
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
-    }
+    fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
 
-    // Colours are 0x00BBGGRR in Win32 GDI
     const COL_BG: u32 = 0x16_11_0e;
     const COL_CARD: u32 = 0x22_1b_16;
     const COL_BORDER: u32 = 0x3d_32_2a;
@@ -796,11 +1018,17 @@ mod gui {
     const COL_MUTED: u32 = 0x9e_94_8b;
     const COL_OK: u32 = 0x5e_c5_22;
 
+    #[derive(Clone)]
     enum Hit {
         NewInstance,
+        ShowAll,
+        HideAll,
+        StopAll,
         OpenUrl,
         Toggle(String, u16),
         Stop(String, u16),
+        ClonePartial(String),
+        Snapshot(String, u16),
     }
 
     struct Ui {
@@ -816,22 +1044,18 @@ mod gui {
         font: H,
         font_bold: H,
         font_small: H,
-        /// true if user chose "Close window, keep HTTP server alive"
         keep_server_alive: bool,
     }
 
     static mut UI: Option<Ui> = None;
     #[allow(static_mut_refs)]
-    fn ui() -> &'static mut Ui {
-        unsafe { UI.as_mut().unwrap() }
-    }
+    fn ui() -> &'static mut Ui { unsafe { UI.as_mut().unwrap() } }
 
     unsafe fn fill_rect(hdc: H, rc: &Rect, col: u32) {
         let br = CreateSolidBrush(col);
         FillRect(hdc, rc, br);
         DeleteObject(br);
     }
-
     unsafe fn frame_rect(hdc: H, rc: &Rect, col: u32) {
         let br = CreateSolidBrush(col);
         FillRect(hdc, &Rect { l: rc.l, t: rc.t, r: rc.r, b: rc.t + 1 }, br);
@@ -840,7 +1064,6 @@ mod gui {
         FillRect(hdc, &Rect { l: rc.r - 1, t: rc.t, r: rc.r, b: rc.b }, br);
         DeleteObject(br);
     }
-
     unsafe fn draw_text(hdc: H, font: H, col: u32, text: &str, mut rc: Rect, fmt: u32) {
         SelectObject(hdc, font);
         SetTextColor(hdc, col);
@@ -866,23 +1089,14 @@ mod gui {
         let dpi = u.dpi.max(96);
         let sc = |v: i32| v * dpi / 96;
 
-        // Background
         fill_rect(hdc, &cli, COL_BG);
 
-        // Header bar
-        let hdr_h = sc(80);
+        let hdr_h = sc(84);
         let hdr = Rect { l: 0, t: 0, r: cw, b: hdr_h };
         fill_rect(hdc, &hdr, COL_CARD);
         fill_rect(hdc, &Rect { l: 0, t: hdr_h - 1, r: cw, b: hdr_h }, COL_BORDER);
 
-        draw_text(
-            hdc,
-            u.font_title,
-            COL_TEXT,
-            "Tinydroid Manager",
-            Rect { l: sc(22), t: sc(12), r: cw - sc(270), b: sc(44) },
-            0x20,
-        );
+        draw_text(hdc, u.font_title, COL_TEXT, "Tinydroid Manager", Rect { l: sc(22), t: sc(12), r: cw - sc(540), b: sc(44) }, 0x20);
 
         let snap: Vec<CardSnapshot> = {
             let st = u.state.lock().unwrap();
@@ -890,10 +1104,13 @@ mod gui {
                 .values()
                 .map(|i| CardSnapshot {
                     id: i.id.clone(),
+                    label: i.label.clone(),
                     mcp_port: i.mcp_port,
                     adb_port: i.adb_port,
                     online: i.info.online,
                     hidden: i.info.hidden,
+                    auto_restart: i.auto_restart,
+                    snap_count: i.snap_count,
                     rss_kb: i.info.rss_kb,
                     java_heap_kb: i.info.java_heap_kb,
                     package: i.info.package.clone(),
@@ -902,36 +1119,39 @@ mod gui {
                 .collect()
         };
 
-        // Clickable server URL link
-        let prefix = "Serwer: ";
-        let prefix_rc = Rect { l: sc(22), t: sc(46), r: sc(80), b: sc(72) };
-        draw_text(hdc, u.font_small, COL_MUTED, prefix, prefix_rc, 0x20);
-        let link_l = sc(80);
-        let link_w = sc(175);
-        let link_rc = Rect { l: link_l, t: sc(46), r: link_l + link_w, b: sc(72) };
+        draw_text(hdc, u.font_small, COL_MUTED, "Serwer: ", Rect { l: sc(22), t: sc(48), r: sc(80), b: sc(74) }, 0x20);
+        let link_rc = Rect { l: sc(80), t: sc(48), r: sc(258), b: sc(74) };
         draw_text(hdc, u.font_small, COL_ACCENT, &u.server_url, link_rc, 0x20);
         u.hits.push((link_rc, Hit::OpenUrl));
-
         let meta_txt = format!("•  {} instancji  •  {}", snap.len(), u.bin_name);
-        draw_text(
-            hdc,
-            u.font_small,
-            COL_MUTED,
-            &meta_txt,
-            Rect { l: link_rc.r + sc(4), t: sc(46), r: cw - sc(270), b: sc(72) },
-            0x20,
-        );
+        draw_text(hdc, u.font_small, COL_MUTED, &meta_txt, Rect { l: link_rc.r + sc(4), t: sc(48), r: cw - sc(540), b: sc(74) }, 0x20);
 
-        // "+ Nowa instancja" button
-        let new_btn = Rect { l: (cw - sc(250)).max(sc(280)), t: sc(20), r: cw - sc(22), b: sc(60) };
+        // Header action buttons (right side)
+        let stop_all = Rect { l: cw - sc(115), t: sc(22), r: cw - sc(20), b: sc(62) };
+        let hide_all = Rect { l: cw - sc(220), t: sc(22), r: cw - sc(123), b: sc(62) };
+        let show_all = Rect { l: cw - sc(325), t: sc(22), r: cw - sc(228), b: sc(62) };
+        let new_btn = Rect { l: cw - sc(520), t: sc(22), r: cw - sc(333), b: sc(62) };
+
         fill_rect(hdc, &new_btn, COL_ACCENT);
-        draw_text(hdc, u.font_bold, 0x00ff_ffff, "+ Nowa instancja (--tray)", new_btn, 0x25);
+        draw_text(hdc, u.font_bold, 0x00ff_ffff, "+ Nowa (--tray)", new_btn, 0x25);
         u.hits.push((new_btn, Hit::NewInstance));
+
+        fill_rect(hdc, &show_all, COL_BTN); frame_rect(hdc, &show_all, COL_BORDER);
+        draw_text(hdc, u.font_small, COL_TEXT, "Pokaż wsz.", show_all, 0x25);
+        u.hits.push((show_all, Hit::ShowAll));
+
+        fill_rect(hdc, &hide_all, COL_BTN); frame_rect(hdc, &hide_all, COL_BORDER);
+        draw_text(hdc, u.font_small, COL_TEXT, "Ukryj wsz.", hide_all, 0x25);
+        u.hits.push((hide_all, Hit::HideAll));
+
+        fill_rect(hdc, &stop_all, COL_DANGER);
+        draw_text(hdc, u.font_small, 0x00ff_ffff, "Stop wsz.", stop_all, 0x25);
+        u.hits.push((stop_all, Hit::StopAll));
 
         // Cards grid
         let pad = sc(20);
-        let card_w = sc(260);
-        let card_h = sc(470);
+        let card_w = sc(264);
+        let card_h = sc(512);
         let preview_h = sc(330);
         let cols = ((cw - pad) / (card_w + pad)).max(1);
         let rows = if snap.is_empty() { 0 } else { (snap.len() as i32 + cols - 1) / cols };
@@ -945,54 +1165,31 @@ mod gui {
 
         let si = ScrollInfo {
             cb_size: std::mem::size_of::<ScrollInfo>() as u32,
-            f_mask: 0x17, // SIF_ALL
-            n_min: 0,
-            n_max: content_h.max(1),
-            n_page: view_h as u32,
-            n_pos: u.scroll_y,
-            n_track_pos: 0,
+            f_mask: 0x17, n_min: 0, n_max: content_h.max(1), n_page: view_h as u32, n_pos: u.scroll_y, n_track_pos: 0,
         };
-        SetScrollInfo(hwnd, 1 /* SB_VERT */, &si, 1);
+        SetScrollInfo(hwnd, 1, &si, 1);
 
         if snap.is_empty() {
-            draw_text(
-                hdc,
-                u.font,
-                COL_MUTED,
-                "Brak aktywnych instancji. Kliknij „+ Nowa instancja (--tray)”.",
-                Rect { l: sc(20), t: hdr_h + sc(80), r: cw - sc(20), b: hdr_h + sc(150) },
-                0x25,
-            );
+            draw_text(hdc, u.font, COL_MUTED, "Brak aktywnych instancji. Kliknij „+ Nowa (--tray)”.", Rect { l: sc(20), t: hdr_h + sc(80), r: cw - sc(20), b: hdr_h + sc(150) }, 0x25);
         } else {
             for (i, c) in snap.iter().enumerate() {
                 let col = (i as i32) % cols;
                 let row = (i as i32) / cols;
                 let x = pad + col * (card_w + pad);
                 let y = hdr_h + pad + row * (card_h + pad) - u.scroll_y;
-                if y + card_h < hdr_h || y > ch {
-                    continue;
-                }
+                if y + card_h < hdr_h || y > ch { continue; }
                 let card = Rect { l: x, t: y, r: x + card_w, b: y + card_h };
                 fill_rect(hdc, &card, COL_CARD);
                 frame_rect(hdc, &card, COL_BORDER);
 
-                // Preview area
                 let prv = Rect { l: x + 1, t: y + 1, r: x + card_w - 1, b: y + preview_h };
                 fill_rect(hdc, &prv, 0x000f_0b09);
                 if let Some(th) = &c.thumb {
                     let bi = BitmapInfo {
                         header: BitmapInfoHeader {
                             bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                            bi_width: th.w as i32,
-                            bi_height: -(th.h as i32), // top-down
-                            bi_planes: 1,
-                            bi_bit_count: 32,
-                            bi_compression: 0,
-                            bi_size_image: 0,
-                            bi_xppm: 0,
-                            bi_yppm: 0,
-                            bi_clr_used: 0,
-                            bi_clr_important: 0,
+                            bi_width: th.w as i32, bi_height: -(th.h as i32), bi_planes: 1, bi_bit_count: 32,
+                            bi_compression: 0, bi_size_image: 0, bi_xppm: 0, bi_yppm: 0, bi_clr_used: 0, bi_clr_important: 0,
                         },
                         colors: [0],
                     };
@@ -1003,70 +1200,58 @@ mod gui {
                     let dh = (th.h as f32 * scale) as i32;
                     let dx = prv.l + ((pw as i32 - dw) / 2);
                     let dy = prv.t + ((ph as i32 - dh) / 2);
-                    SetStretchBltMode(hdc, 4); // HALFTONE
-                    StretchDIBits(
-                        hdc,
-                        dx,
-                        dy,
-                        dw,
-                        dh,
-                        0,
-                        0,
-                        th.w as i32,
-                        th.h as i32,
-                        th.bgra.as_ptr(),
-                        &bi,
-                        0,
-                        0x00cc_0020,
-                    );
+                    SetStretchBltMode(hdc, 4);
+                    StretchDIBits(hdc, dx, dy, dw, dh, 0, 0, th.w as i32, th.h as i32, th.bgra.as_ptr(), &bi, 0, 0x00cc_0020);
                 } else {
                     draw_text(hdc, u.font_small, COL_MUTED, "Brak klatki...", prv, 0x25);
                 }
                 u.hits.push((prv, Hit::Toggle(c.id.clone(), c.mcp_port)));
 
-                // Status badge
-                let status_txt = if !c.online {
-                    "Offline"
-                } else if c.hidden {
-                    "W tle"
-                } else {
-                    "Widoczna"
-                };
+                let status_txt = if !c.online { "Offline" } else if c.hidden { "W tle" } else { "Widoczna" };
                 let status_col = if c.online { COL_OK } else { COL_MUTED };
                 let badge = Rect { l: prv.r - sc(82), t: prv.t + sc(8), r: prv.r - sc(8), b: prv.t + sc(32) };
                 fill_rect(hdc, &badge, 0x0011_11_11);
                 draw_text(hdc, u.font_small, status_col, status_txt, badge, 0x25);
 
-                // Metadata
-                draw_text(hdc, u.font_bold, COL_TEXT, &c.id, Rect { l: x + sc(12), t: y + preview_h + sc(8), r: x + card_w - sc(12), b: y + preview_h + sc(32) }, 0x20);
+                let title = if c.label.is_empty() { c.id.as_str() } else { c.label.as_str() };
+                draw_text(hdc, u.font_bold, COL_TEXT, title, Rect { l: x + sc(12), t: y + preview_h + sc(8), r: x + card_w - sc(12), b: y + preview_h + sc(32) }, 0x20);
                 let pkg = if c.package.is_empty() { "—" } else { c.package.as_str() };
                 draw_text(hdc, u.font_small, COL_MUTED, pkg, Rect { l: x + sc(12), t: y + preview_h + sc(32), r: x + card_w - sc(12), b: y + preview_h + sc(52) }, 0x20);
                 let stats = if c.online {
-                    format!("{} MB RAM • Java {:.1} MB", c.rss_kb / 1024, c.java_heap_kb as f64 / 1024.0)
-                } else {
-                    "—".into()
-                };
+                    format!("{} MB RAM • Java {:.1} MB{}", c.rss_kb / 1024, c.java_heap_kb as f64 / 1024.0, if c.auto_restart { " • WD" } else { "" })
+                } else { "—".into() };
                 draw_text(hdc, u.font_small, COL_MUTED, &stats, Rect { l: x + sc(12), t: y + preview_h + sc(52), r: x + card_w - sc(12), b: y + preview_h + sc(72) }, 0x20);
                 let ports = if c.adb_port > 0 {
-                    format!("MCP :{} • ADB :{}", c.mcp_port, c.adb_port)
+                    format!("MCP :{} • ADB :{} • {} snap", c.mcp_port, c.adb_port, c.snap_count)
                 } else {
-                    format!("MCP :{}", c.mcp_port)
+                    format!("MCP :{} • {} snap", c.mcp_port, c.snap_count)
                 };
                 draw_text(hdc, u.font_small, COL_MUTED, &ports, Rect { l: x + sc(12), t: y + preview_h + sc(72), r: x + card_w - sc(12), b: y + preview_h + sc(92) }, 0x20);
 
-                // Single toggle button + Stop button
-                let btn_y1 = y + card_h - sc(42);
-                let btn_y2 = y + card_h - sc(10);
+                // Row 1: Pokaż/Ukryj | Stop
                 let mid = x + card_w / 2;
-                let toggle_rc = Rect { l: x + sc(10), t: btn_y1, r: mid - sc(5), b: btn_y2 };
-                let stop_rc = Rect { l: mid + sc(5), t: btn_y1, r: x + card_w - sc(10), b: btn_y2 };
-                fill_rect(hdc, &toggle_rc, COL_BTN);
-                frame_rect(hdc, &toggle_rc, COL_BORDER);
+                let r1y1 = y + card_h - sc(82);
+                let r1y2 = y + card_h - sc(48);
+                let toggle_rc = Rect { l: x + sc(10), t: r1y1, r: mid - sc(4), b: r1y2 };
+                let stop_rc = Rect { l: mid + sc(4), t: r1y1, r: x + card_w - sc(10), b: r1y2 };
+                fill_rect(hdc, &toggle_rc, COL_BTN); frame_rect(hdc, &toggle_rc, COL_BORDER);
                 draw_text(hdc, u.font_small, COL_TEXT, if c.hidden { "Pokaż" } else { "Ukryj" }, toggle_rc, 0x25);
                 fill_rect(hdc, &stop_rc, COL_DANGER);
                 draw_text(hdc, u.font_small, 0x00ff_ffff, "Stop", stop_rc, 0x25);
                 u.hits.push((toggle_rc, Hit::Toggle(c.id.clone(), c.mcp_port)));
                 u.hits.push((stop_rc, Hit::Stop(c.id.clone(), c.mcp_port)));
+
+                // Row 2: Klon (konto) | Snap
+                let r2y1 = y + card_h - sc(42);
+                let r2y2 = y + card_h - sc(10);
+                let clone_rc = Rect { l: x + sc(10), t: r2y1, r: mid - sc(4), b: r2y2 };
+                let snap_rc = Rect { l: mid + sc(4), t: r2y1, r: x + card_w - sc(10), b: r2y2 };
+                fill_rect(hdc, &clone_rc, COL_BTN); frame_rect(hdc, &clone_rc, COL_BORDER);
+                draw_text(hdc, u.font_small, COL_TEXT, "Klon (konto)", clone_rc, 0x25);
+                fill_rect(hdc, &snap_rc, COL_BTN); frame_rect(hdc, &snap_rc, COL_BORDER);
+                draw_text(hdc, u.font_small, COL_TEXT, &format!("Snap ({})", c.snap_count), snap_rc, 0x25);
+                u.hits.push((clone_rc, Hit::ClonePartial(c.id.clone())));
+                u.hits.push((snap_rc, Hit::Snapshot(c.id.clone(), c.mcp_port)));
             }
         }
 
@@ -1079,19 +1264,10 @@ mod gui {
 
     unsafe extern "system" fn wnd_proc(hwnd: H, msg: u32, wparam: usize, lparam: isize) -> isize {
         match msg {
-            0x000f => {
-                // WM_PAINT
-                paint(hwnd);
-                0
-            }
-            0x0014 => 1, // WM_ERASEBKGND (double-buffered)
-            0x0113 => {
-                // WM_TIMER
-                InvalidateRect(hwnd, null(), 0);
-                0
-            }
+            0x000f => { if UI.is_some() { paint(hwnd); } 0 }
+            0x0014 => 1,
+            0x0113 => { InvalidateRect(hwnd, null(), 0); 0 }
             0x020a => {
-                // WM_MOUSEWHEEL
                 let u = ui();
                 let delta = ((wparam >> 16) as i16) as i32;
                 let step = u.dpi.max(96) * 80 / 96;
@@ -1101,107 +1277,126 @@ mod gui {
                 0
             }
             0x0115 => {
-                // WM_VSCROLL
                 let u = ui();
                 let code = (wparam & 0xffff) as u32;
                 let max_scroll = (u.content_h - u.view_h).max(0);
                 let line = u.dpi.max(96) * 60 / 96;
                 let page = (u.view_h - line).max(line);
                 match code {
-                    0 => u.scroll_y = (u.scroll_y - line).max(0), // SB_LINEUP
-                    1 => u.scroll_y = (u.scroll_y + line).min(max_scroll), // SB_LINEDOWN
-                    2 => u.scroll_y = (u.scroll_y - page).max(0), // SB_PAGEUP
-                    3 => u.scroll_y = (u.scroll_y + page).min(max_scroll), // SB_PAGEDOWN
-                    4 | 5 => {
-                        // SB_THUMBPOSITION / SB_THUMBTRACK
-                        let pos = ((wparam >> 16) & 0xffff) as i32;
-                        u.scroll_y = pos.clamp(0, max_scroll);
-                    }
+                    0 => u.scroll_y = (u.scroll_y - line).max(0),
+                    1 => u.scroll_y = (u.scroll_y + line).min(max_scroll),
+                    2 => u.scroll_y = (u.scroll_y - page).max(0),
+                    3 => u.scroll_y = (u.scroll_y + page).min(max_scroll),
+                    4 | 5 => u.scroll_y = (((wparam >> 16) & 0xffff) as i32).clamp(0, max_scroll),
                     _ => {}
                 }
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
             0x0202 => {
-                // WM_LBUTTONUP
                 let x = (lparam & 0xffff) as i16 as i32;
                 let y = ((lparam >> 16) & 0xffff) as i16 as i32;
                 let u = ui();
-                let hit = u.hits.iter().find(|(rc, _)| rc.hit(x, y)).map(|(_, h)| match h {
-                    Hit::NewInstance => Hit::NewInstance,
-                    Hit::OpenUrl => Hit::OpenUrl,
-                    Hit::Toggle(id, p) => Hit::Toggle(id.clone(), *p),
-                    Hit::Stop(id, p) => Hit::Stop(id.clone(), *p),
-                });
+                let hit = u.hits.iter().find(|(rc, _)| rc.hit(x, y)).map(|(_, h)| h.clone());
                 if let Some(h) = hit {
                     let st = Arc::clone(&u.state);
                     match h {
                         Hit::NewInstance => {
-                            let _ = spawn_instance(&st, None);
+                            let _ = spawn_instance(&st, None, None, None, None, false, None);
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                        Hit::ShowAll => {
+                            let ports: Vec<u16> = {
+                                let mut s = st.lock().unwrap();
+                                for i in s.instances.values_mut() { i.info.hidden = false; }
+                                s.instances.values().map(|i| i.mcp_port).collect()
+                            };
+                            std::thread::spawn(move || { for p in ports { let _ = mcp_call(p, "show_window", 500); } });
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                        Hit::HideAll => {
+                            let ports: Vec<u16> = {
+                                let mut s = st.lock().unwrap();
+                                for i in s.instances.values_mut() { i.info.hidden = true; }
+                                s.instances.values().map(|i| i.mcp_port).collect()
+                            };
+                            std::thread::spawn(move || { for p in ports { let _ = mcp_call(p, "hide_window", 500); } });
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                        Hit::StopAll => {
+                            std::thread::spawn(move || stop_all_instances(&st));
                             InvalidateRect(hwnd, null(), 0);
                         }
                         Hit::OpenUrl => {
-                            let _ = Command::new("rundll32.exe")
-                                .args(["url.dll,FileProtocolHandler", &u.server_url])
-                                .spawn();
+                            let _ = Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", &u.server_url]).spawn();
                         }
                         Hit::Toggle(id, port) => {
-                            // Optimistic flip for instant UI response, MCP call in background thread
                             {
                                 let mut s = st.lock().unwrap();
-                                if let Some(inst) = s.instances.get_mut(&id) {
-                                    inst.info.hidden = !inst.info.hidden;
-                                }
+                                if let Some(inst) = s.instances.get_mut(&id) { inst.info.hidden = !inst.info.hidden; }
                             }
                             InvalidateRect(hwnd, null(), 0);
-                            std::thread::spawn(move || {
-                                let _ = mcp_call(port, "toggle_window", 800);
-                            });
+                            std::thread::spawn(move || { let _ = mcp_call(port, "toggle_window", 800); });
                         }
                         Hit::Stop(id, port) => {
                             std::thread::spawn(move || {
                                 let _ = mcp_call(port, "quit", 1000);
                                 let mut s = st.lock().unwrap();
                                 if let Some(mut inst) = s.instances.remove(&id) {
-                                    if let Some(mut c) = inst.child.take() {
-                                        let _ = c.kill();
-                                    }
+                                    if let Some(mut c) = inst.child.take() { let _ = c.kill(); }
                                 }
                             });
                             InvalidateRect(hwnd, null(), 0);
+                        }
+                        Hit::ClonePartial(id) => {
+                            std::thread::spawn(move || { let _ = clone_and_start(&st, &id, CloneMode::Partial, None); });
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                        Hit::Snapshot(id, port) => {
+                            let txt = wide("Snapshot instancji:\n\n• TAK — zapisz nowy snapshot stanu\n• NIE — przywróć ostatni snapshot\n• ANULUJ — wróć");
+                            let cap = wide("Tinydroid Snapshot");
+                            let choice = MessageBoxW(hwnd, txt.as_ptr(), cap.as_ptr(), 0x23);
+                            if choice == 6 || choice == 7 {
+                                std::thread::spawn(move || {
+                                    let (root, dir) = {
+                                        let s = st.lock().unwrap();
+                                        let Some(inst) = s.instances.get(&id) else { return; };
+                                        (s.data_root.clone(), PathBuf::from(&inst.data_dir))
+                                    };
+                                    let _ = mcp_call(port, "quit", 600);
+                                    std::thread::sleep(Duration::from_millis(250));
+                                    if choice == 6 {
+                                        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                                        let _ = storage::create_snapshot(&root, &id, &dir, &format!("snap-{ts}"));
+                                    } else if let Some(latest) = storage::list_snapshots(&root, &id).first() {
+                                        let _ = storage::restore_snapshot(&root, &id, &dir, &latest.name);
+                                    }
+                                    let mut s = st.lock().unwrap();
+                                    let bin = s.bin.clone();
+                                    if let Some(inst) = s.instances.get_mut(&id) {
+                                        if let Ok(c) = spawn_process(&bin, &inst.data_dir, inst.adb_port, inst.mcp_port, &inst.proxy, &inst.extra_args, None) {
+                                            inst.child = Some(c);
+                                        }
+                                        inst.snap_count = storage::list_snapshots(&root, &id).len();
+                                    }
+                                });
+                            }
                         }
                     }
                 }
                 0
             }
             0x0010 => {
-                // WM_CLOSE: ask user whether to stop everything or keep HTTP server + instances running
                 let text = wide("Czy zamknąć Tinydroid Manager całkowicie i wyłączyć wszystkie instancje?\n\n• TAK — zamknij wszystko i wyłącz wszystkie instancje\n• NIE — zamknij tylko okno, zostaw serwer WWW i instancje w tle\n• ANULUJ — wróć do okna");
                 let cap = wide("Tinydroid Manager");
-                let choice = MessageBoxW(hwnd, text.as_ptr(), cap.as_ptr(), 0x23 /* MB_YESNOCANCEL | MB_ICONQUESTION */);
-                match choice {
-                    6 => {
-                        // IDYES: close everything + stop all instances
-                        ui().keep_server_alive = false;
-                        stop_all_instances(&ui().state);
-                        DestroyWindow(hwnd);
-                    }
-                    7 => {
-                        // IDNO: hide/close window, keep server & instances running
-                        ui().keep_server_alive = true;
-                        ShowWindow(hwnd, 0);
-                        DestroyWindow(hwnd);
-                    }
-                    _ => {} // IDCANCEL
+                match MessageBoxW(hwnd, text.as_ptr(), cap.as_ptr(), 0x23) {
+                    6 => { ui().keep_server_alive = false; stop_all_instances(&ui().state); DestroyWindow(hwnd); }
+                    7 => { ui().keep_server_alive = true; ShowWindow(hwnd, 0); DestroyWindow(hwnd); }
+                    _ => {}
                 }
                 0
             }
-            0x0002 => {
-                // WM_DESTROY
-                KillTimer(hwnd, 1);
-                PostQuitMessage(0);
-                0
-            }
+            0x0002 => { KillTimer(hwnd, 1); PostQuitMessage(0); 0 }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
@@ -1212,56 +1407,19 @@ mod gui {
             let cls = wide("TinydroidManager");
             let icon = LoadIconW(inst, 1);
             let wc = WndClassW {
-                size: std::mem::size_of::<WndClassW>() as u32,
-                style: 0,
-                proc_fn: wnd_proc,
-                cx: 0,
-                wx: 0,
-                inst,
-                icon,
-                cursor: LoadCursorW(0, 32512),
-                back: 0,
-                menu: null(),
-                class_name: cls.as_ptr(),
-                small_icon: icon,
+                size: std::mem::size_of::<WndClassW>() as u32, style: 0, proc_fn: wnd_proc, cx: 0, wx: 0,
+                inst, icon, cursor: LoadCursorW(0, 32512), back: 0, menu: null(), class_name: cls.as_ptr(), small_icon: icon,
             };
             RegisterClassExW(&wc);
             let title = wide("Tinydroid Manager");
-            let hwnd = CreateWindowExW(
-                0,
-                cls.as_ptr(),
-                title.as_ptr(),
-                0x00cf_0000 | 0x0020_0000, // WS_OVERLAPPEDWINDOW | WS_VSCROLL
-                120,
-                80,
-                1140,
-                720,
-                0,
-                0,
-                inst,
-                0,
-            );
+            let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), 0x00cf_0000 | 0x0020_0000, 120, 80, 1200, 760, 0, 0, inst, 0);
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
             let sf = |px: i32| -(px * dpi / 96);
             let font_title = CreateFontW(sf(22), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
             let font = CreateFontW(sf(16), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
             let font_bold = CreateFontW(sf(16), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
             let font_small = CreateFontW(sf(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
-            UI = Some(Ui {
-                state,
-                server_url,
-                bin_name,
-                hits: vec![],
-                dpi,
-                scroll_y: 0,
-                content_h: 0,
-                view_h: 0,
-                font_title,
-                font,
-                font_bold,
-                font_small,
-                keep_server_alive: false,
-            });
+            UI = Some(Ui { state, server_url, bin_name, hits: vec![], dpi, scroll_y: 0, content_h: 0, view_h: 0, font_title, font, font_bold, font_small, keep_server_alive: false });
             let dark: i32 = 1;
             let _ = DwmSetWindowAttribute(hwnd, 20, &dark, 4);
             ShowWindow(hwnd, 10);
@@ -1283,45 +1441,32 @@ fn main() {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--port" => {
-                if let Some(p) = args.next().and_then(|v| v.parse().ok()) {
-                    port = p;
-                }
-            }
+            "--port" => if let Some(p) = args.next().and_then(|v| v.parse().ok()) { port = p; },
             "--server" | "--headless" => server_only = true,
             _ => {}
         }
     }
 
     let bin = detect_bin();
-    let bin_name = bin
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "tinydroid.exe".into());
+    let bin_name = bin.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "tinydroid.exe".into());
     let data_root = default_data_root(&bin);
-    let state = Arc::new(Mutex::new(State {
-        bin,
-        data_root,
-        instances: BTreeMap::new(),
-    }));
+    let profiles = config::load(&data_root);
+    let state = Arc::new(Mutex::new(State { bin, data_root, instances: BTreeMap::new(), profiles }));
 
     start_discovery_thread(Arc::clone(&state), port);
     start_poller_thread(Arc::clone(&state));
 
     let server_url = format!("http://127.0.0.1:{port}");
-
     #[cfg(windows)]
     if !server_only {
         let srv_state = Arc::clone(&state);
         let srv_thread = std::thread::spawn(move || start_http_server(srv_state, port));
         let keep_server = gui::run(Arc::clone(&state), server_url, bin_name);
         if keep_server {
-            // User chose "No": keep HTTP server & all instances alive in the background.
             let _ = srv_thread.join();
         }
         return;
     }
-
     let _ = (server_only, server_url, bin_name);
     start_http_server(state, port);
 }

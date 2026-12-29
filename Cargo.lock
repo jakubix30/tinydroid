@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "tinydroid"
-version = "0.11.11"
+version = "0.12.0"
 dependencies = [
  "dlmalloc",
  "libc",
@@ -161,11 +161,11 @@ dependencies = [
 
 [[package]]
 name = "tinydroid-macro"
-version = "0.11.11"
+version = "0.12.0"
 
 [[package]]
 name = "tinydroid-manager"
-version = "0.11.11"
+version = "0.12.0"
 
 [[package]]
 name = "tinydroid-web"

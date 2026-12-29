@@ -5,113 +5,40 @@
   <title>Tinydroid Manager</title>
   <style>
     :root {
-      --bg: #0e1116;
-      --card: #161b22;
-      --border: #2a323d;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --accent: #3b82f6;
-      --danger: #ef4444;
-      --ok: #22c55e;
+      --bg: #0e1116; --card: #161b22; --border: #2a323d;
+      --text: #e6edf3; --muted: #8b949e; --accent: #3b82f6;
+      --danger: #ef4444; --ok: #22c55e;
     }
     * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      padding: 20px;
-    }
-    header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 12px;
-      margin-bottom: 20px;
-      padding-bottom: 14px;
-      border-bottom: 1px solid var(--border);
-    }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 20px; }
+    header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; padding-bottom: 14px; border-bottom: 1px solid var(--border); }
     h1 { margin: 0; font-size: 20px; font-weight: 600; }
     .controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    input, button {
-      font: inherit;
-      font-size: 13px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      padding: 7px 12px;
-      background: var(--card);
-      color: var(--text);
-    }
+    input, button { font: inherit; font-size: 13px; border-radius: 8px; border: 1px solid var(--border); padding: 7px 12px; background: var(--card); color: var(--text); }
     button { cursor: pointer; font-weight: 500; }
     button:hover { border-color: var(--accent); }
     button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
     button.danger { color: #fca5a5; border-color: #7f1d1d; }
     button.danger:hover { background: #7f1d1d; color: #fff; }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-      gap: 16px;
-    }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      overflow: hidden;
-      display: flex;
-      flex-direction: column;
-    }
-    .preview {
-      aspect-ratio: 9 / 16;
-      background: #090b0f;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      cursor: pointer;
-      position: relative;
-      overflow: hidden;
-    }
-    .preview img {
-      width: 100%;
-      height: 100%;
-      object-fit: contain;
-      display: block;
-    }
-    .preview .hint {
-      position: absolute;
-      inset: auto 8px 8px 8px;
-      background: rgba(0, 0, 0, 0.72);
-      color: #fff;
-      font-size: 11px;
-      padding: 4px 8px;
-      border-radius: 6px;
-      text-align: center;
-      opacity: 0;
-      transition: opacity .15s;
-    }
-    .preview:hover .hint { opacity: 1; }
-    .badge {
-      position: absolute;
-      top: 8px;
-      right: 8px;
-      font-size: 11px;
-      padding: 2px 7px;
-      border-radius: 99px;
-      background: rgba(0,0,0,0.75);
-      border: 1px solid var(--border);
-    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
+    .preview { aspect-ratio: 9 / 16; background: #090b0f; display: flex; align-items: center; justify-content: center; cursor: pointer; position: relative; overflow: hidden; }
+    .preview img { width: 100%; height: 100%; object-fit: contain; display: block; }
+    .badge { position: absolute; top: 8px; right: 8px; font-size: 11px; padding: 2px 8px; border-radius: 99px; background: rgba(0,0,0,0.75); border: 1px solid var(--border); }
     .badge.ok { color: var(--ok); }
     .meta { padding: 10px 12px; font-size: 12px; display: grid; gap: 4px; }
     .meta .title { font-size: 14px; font-weight: 600; }
     .meta .muted { color: var(--muted); }
-    .actions {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 6px;
-      padding: 0 12px 12px;
-    }
+    .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 0 12px 12px; }
     .actions button { padding: 6px 8px; font-size: 12px; }
     .empty { color: var(--muted); padding: 48px 0; text-align: center; grid-column: 1 / -1; }
+    .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.65); display: none; align-items: center; justify-content: center; z-index: 99; padding: 20px; }
+    .modal-bg.open { display: flex; }
+    .modal { background: var(--card); border: 1px solid var(--border); border-radius: 12px; width: min(640px, 100%); max-height: 85vh; display: flex; flex-direction: column; overflow: hidden; }
+    .modal header { margin: 0; padding: 14px 16px; }
+    .modal .body { padding: 16px; overflow: auto; display: grid; gap: 10px; }
+    .row { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+    pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 11px; background: var(--bg); padding: 10px; border-radius: 8px; border: 1px solid var(--border); max-height: 55vh; overflow: auto; }
   </style>
 </head>
 <body>
@@ -121,12 +48,26 @@
       <div id="status" style="font-size:12px;color:var(--muted)">Ładowanie...</div>
     </div>
     <div class="controls">
-      <input id="apkPath" placeholder="Opcjonalna ścieżka APK (np. D:\apks\app.apk)" size="34">
-      <button class="primary" onclick="spawnInstance()">+ Nowa instancja (--tray)</button>
+      <input id="apkPath" placeholder="Opcjonalna ścieżka APK" size="22">
+      <input id="proxyInput" placeholder="Proxy URL (opcjonalnie)" size="20">
+      <button class="primary" onclick="spawnInstance()">+ Nowa (--tray)</button>
+      <button onclick="bulk('show_all')">Pokaż wsz.</button>
+      <button onclick="bulk('hide_all')">Ukryj wsz.</button>
+      <button class="danger" onclick="bulk('stop_all')">Stop wsz.</button>
     </div>
   </header>
 
   <main id="grid" class="grid"></main>
+
+  <div id="modalBg" class="modal-bg" onclick="if(event.target===this) closeModal()">
+    <div class="modal">
+      <header>
+        <strong id="modalTitle">Modal</strong>
+        <button onclick="closeModal()">Zamknij</button>
+      </header>
+      <div id="modalBody" class="body"></div>
+    </div>
+  </div>
 
   <script>
     const cards = new Map();
@@ -139,18 +80,64 @@
         body: body ? JSON.stringify(body) : undefined,
       });
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || res.statusText);
-      return res.json();
+      const ct = res.headers.get('content-type') || '';
+      return ct.includes('application/json') ? res.json() : res.text();
     }
+
+    function openModal(title, html) {
+      document.getElementById('modalTitle').textContent = title;
+      document.getElementById('modalBody').innerHTML = html;
+      document.getElementById('modalBg').classList.add('open');
+    }
+    function closeModal() { document.getElementById('modalBg').classList.remove('open'); }
 
     async function spawnInstance() {
       const apk = document.getElementById('apkPath').value.trim();
-      await api('/api/instances', 'POST', { tray: true, apk: apk || undefined });
-      setTimeout(refresh, 900);
+      const proxy = document.getElementById('proxyInput').value.trim();
+      await api('/api/instances', 'POST', { tray: true, apk: apk || undefined, proxy: proxy || undefined });
+      setTimeout(refresh, 700);
     }
 
-    async function action(id, act) {
-      await api(`/api/instances/${encodeURIComponent(id)}/${act}`, 'POST');
+    async function bulk(act) {
+      await api('/api/instances/bulk', 'POST', { action: act });
+      setTimeout(refresh, 300);
+    }
+
+    async function action(id, act, body) {
+      await api(`/api/instances/${encodeURIComponent(id)}/${act}`, 'POST', body);
       setTimeout(refresh, 250);
+    }
+
+    async function openSnapshots(id) {
+      const data = await api(`/api/instances/${encodeURIComponent(id)}/snapshots`);
+      const rows = (data.snapshots || []).map(s => `
+        <div class="row">
+          <div><strong>${s.name}</strong> <span style="color:var(--muted)">(${(s.sizeBytes/1048576).toFixed(1)} MB)</span></div>
+          <div style="display:flex;gap:6px">
+            <button onclick="api('/api/instances/${encodeURIComponent(id)}/snapshots/${encodeURIComponent(s.name)}/restore','POST').then(closeModal)">Przywróć</button>
+            <button class="danger" onclick="api('/api/instances/${encodeURIComponent(id)}/snapshots/${encodeURIComponent(s.name)}','DELETE').then(()=>openSnapshots('${id}'))">Usuń</button>
+          </div>
+        </div>`).join('') || '<div style="color:var(--muted)">Brak snapshotów.</div>';
+      openModal(`Snapshoty: ${id}`, `
+        <div style="display:flex;gap:8px">
+          <input id="snapName" placeholder="Nazwa (np. po-logowaniu)" style="flex:1">
+          <button class="primary" onclick="api('/api/instances/${encodeURIComponent(id)}/snapshots','POST',{name:document.getElementById('snapName').value}).then(()=>openSnapshots('${id}'))">Zapisz</button>
+        </div>${rows}`);
+    }
+
+    async function openLog(id) {
+      const txt = await api(`/api/instances/${encodeURIComponent(id)}/log?lines=150`);
+      openModal(`Log: ${id}`, `<pre>${(txt || '(pusty log)').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}</pre>`);
+    }
+
+    async function openConfig(inst) {
+      openModal(`Ustawienia: ${inst.id}`, `
+        <label>Etykieta <input id="cfgLabel" value="${inst.label || ''}" style="width:100%"></label>
+        <label>Proxy URL <input id="cfgProxy" value="${inst.proxy || ''}" placeholder="http://127.0.0.1:8080" style="width:100%"></label>
+        <label>Dodatkowe flagi <input id="cfgArgs" value="${inst.extraArgs || ''}" placeholder="--gl cpu --fps 30" style="width:100%"></label>
+        <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="cfgWatchdog" ${inst.autoRestart ? 'checked' : ''}> Auto-restart (Watchdog)</label>
+        <button class="primary" onclick="api('/api/instances/${encodeURIComponent(inst.id)}/config','POST',{label:document.getElementById('cfgLabel').value,proxy:document.getElementById('cfgProxy').value,extraArgs:document.getElementById('cfgArgs').value,autoRestart:document.getElementById('cfgWatchdog').checked}).then(()=>{closeModal();refresh();})">Zapisz</button>
+      `);
     }
 
     async function refresh() {
@@ -159,24 +146,21 @@
       try {
         const data = await api('/api/instances');
         const binName = data.bin ? data.bin.split(/[\\/]/).pop() : 'nie wykryto';
-        document.getElementById('status').textContent =
-          `${data.instances.length} instancji • ${binName} • Porty MCP 18100+ / ADB 15555+ • Auto-odświeżanie`;
+        document.getElementById('status').textContent = `${data.instances.length} instancji • ${binName} • Porty MCP 18100+ / ADB 15555+`;
 
         const grid = document.getElementById('grid');
         const emptyEl = grid.querySelector('.empty');
-
         if (!data.instances.length) {
           for (const [, el] of cards) el.remove();
           cards.clear();
           if (!emptyEl) {
             const d = document.createElement('div');
             d.className = 'empty';
-            d.textContent = 'Brak aktywnych instancji. Kliknij „+ Nowa instancja (--tray)”.';
+            d.textContent = 'Brak aktywnych instancji. Kliknij „+ Nowa (--tray)”.';
             grid.appendChild(d);
           }
           return;
         }
-
         if (emptyEl) emptyEl.remove();
 
         const seen = new Set();
@@ -188,13 +172,9 @@
             el = document.createElement('div');
             el.className = 'card';
             el.innerHTML = `
-              <div class="preview">
-                <img alt="${inst.id}">
-                <span class="badge"></span>
-                <div class="hint">Kliknij, aby przełączyć okno</div>
-              </div>
+              <div class="preview"><img alt="${inst.id}"><span class="badge"></span></div>
               <div class="meta">
-                <div class="title">${inst.id}</div>
+                <div class="title"></div>
                 <div class="muted pkg"></div>
                 <div class="muted stats"></div>
                 <div class="muted ports"></div>
@@ -202,39 +182,42 @@
               <div class="actions">
                 <button class="toggle"></button>
                 <button class="danger stop">Stop</button>
+                <button class="clone-p">Klon (konto)</button>
+                <button class="clone-f">Klon (pełny)</button>
+                <button class="snaps"></button>
+                <button class="logs">Log</button>
+                <button class="cfg" style="grid-column:1/-1">Ustawienia / Proxy / WD</button>
               </div>
             `;
             el.querySelector('.preview').onclick = () => action(inst.id, 'toggle');
             el.querySelector('.toggle').onclick = () => action(inst.id, 'toggle');
             el.querySelector('.stop').onclick = () => action(inst.id, 'stop');
+            el.querySelector('.clone-p').onclick = () => action(inst.id, 'clone', { mode: 'partial' });
+            el.querySelector('.clone-f').onclick = () => action(inst.id, 'clone', { mode: 'full' });
+            el.querySelector('.snaps').onclick = () => openSnapshots(inst.id);
+            el.querySelector('.logs').onclick = () => openLog(inst.id);
             grid.appendChild(el);
             cards.set(inst.id, el);
           }
+          el.querySelector('.cfg').onclick = () => openConfig(inst);
           const isHidden = !!inst.info?.hidden;
           const badge = el.querySelector('.badge');
           badge.className = 'badge' + (inst.online ? ' ok' : '');
           badge.textContent = inst.online ? (isHidden ? 'W tle' : 'Widoczna') : 'Offline';
-
-          const toggleBtn = el.querySelector('.toggle');
-          toggleBtn.textContent = isHidden ? 'Pokaż' : 'Ukryj';
-          el.querySelector('.hint').textContent = isHidden
-            ? 'Kliknij, aby pokazać okno'
-            : 'Kliknij, aby schować do traya';
-
+          el.querySelector('.title').textContent = inst.label || inst.id;
+          el.querySelector('.toggle').textContent = isHidden ? 'Pokaż' : 'Ukryj';
+          el.querySelector('.snaps').textContent = `Snap (${inst.snapCount || 0})`;
           el.querySelector('.pkg').textContent = inst.info?.package || '—';
           const rss = inst.info ? `${Math.round(inst.info.rss_kb / 1024)} MB RAM` : '—';
           const java = inst.info ? `Java ${(inst.info.java_heap_kb / 1024).toFixed(1)} MB` : '';
-          el.querySelector('.stats').textContent = `${rss} ${java}`.trim();
+          el.querySelector('.stats').textContent = `${rss} ${java}${inst.autoRestart ? ' • WD' : ''}`.trim();
           el.querySelector('.ports').textContent = `MCP :${inst.mcpPort}` + (inst.adbPort ? ` • ADB :${inst.adbPort}` : '');
           if (inst.online) {
             el.querySelector('img').src = `/api/instances/${encodeURIComponent(inst.id)}/preview.png?t=${ts}`;
           }
         }
         for (const [id, el] of cards) {
-          if (!seen.has(id)) {
-            el.remove();
-            cards.delete(id);
-          }
+          if (!seen.has(id)) { el.remove(); cards.delete(id); }
         }
       } catch (e) {
         document.getElementById('status').textContent = 'Błąd połączenia z Managerem: ' + e.message;
@@ -244,9 +227,7 @@
     }
 
     refresh();
-    setInterval(() => {
-      if (!document.hidden) refresh();
-    }, 1200);
+    setInterval(() => { if (!document.hidden) refresh(); }, 1200);
   </script>
 </body>
 </html>
