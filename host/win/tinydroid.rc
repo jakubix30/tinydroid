@@ -1,8 +1,8 @@
 1 ICON "tinydroid.ico"
 1 24 "tinydroid.manifest"
 1 VERSIONINFO
-FILEVERSION 0,11,5,1
-PRODUCTVERSION 0,11,5,1
+FILEVERSION 0,11,5,2
+PRODUCTVERSION 0,11,5,2
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -12,8 +12,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "Tinydroid"
       VALUE "ProductName", "Tinydroid"
-      VALUE "FileVersion", "0.11.5-a"
-      VALUE "ProductVersion", "0.11.5-a"
+      VALUE "FileVersion", "0.11.5-b"
+      VALUE "ProductVersion", "0.11.5-b"
       VALUE "InternalName", "tinydroid"
       VALUE "OriginalFilename", "tinydroid.exe"
       VALUE "LegalCopyright", "Free for noncommercial use, see LICENSE and NOTICE"

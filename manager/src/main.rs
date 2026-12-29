@@ -987,6 +987,12 @@ mod gui {
         fn MessageBoxW(w: H, text: *const u16, cap: *const u16, ty: u32) -> i32;
         fn GetDpiForWindow(w: H) -> u32;
         fn SetScrollInfo(w: H, bar: i32, info: *const ScrollInfo, redraw: i32) -> i32;
+        fn CreatePopupMenu() -> H;
+        fn AppendMenuW(m: H, flags: u32, id: usize, text: *const u16) -> i32;
+        fn TrackPopupMenu(m: H, flags: u32, x: i32, y: i32, res: i32, w: H, rc: isize) -> i32;
+        fn DestroyMenu(m: H) -> i32;
+        fn GetCursorPos(p: *mut Pt) -> i32;
+        fn SetForegroundWindow(w: H) -> i32;
     }
     #[link(name = "gdi32")]
     extern "system" {
@@ -1028,7 +1034,10 @@ mod gui {
         Toggle(String, u16),
         Stop(String, u16),
         ClonePartial(String),
+        CloneFull(String),
         Snapshot(String, u16),
+        OpenLog(String),
+        OpenFolder(String),
     }
 
     struct Ui {
@@ -1151,7 +1160,7 @@ mod gui {
         // Cards grid
         let pad = sc(20);
         let card_w = sc(264);
-        let card_h = sc(512);
+        let card_h = sc(548);
         let preview_h = sc(330);
         let cols = ((cw - pad) / (card_w + pad)).max(1);
         let rows = if snap.is_empty() { 0 } else { (snap.len() as i32 + cols - 1) / cols };
@@ -1230,8 +1239,8 @@ mod gui {
 
                 // Row 1: Pokaż/Ukryj | Stop
                 let mid = x + card_w / 2;
-                let r1y1 = y + card_h - sc(82);
-                let r1y2 = y + card_h - sc(48);
+                let r1y1 = y + card_h - sc(118);
+                let r1y2 = y + card_h - sc(86);
                 let toggle_rc = Rect { l: x + sc(10), t: r1y1, r: mid - sc(4), b: r1y2 };
                 let stop_rc = Rect { l: mid + sc(4), t: r1y1, r: x + card_w - sc(10), b: r1y2 };
                 fill_rect(hdc, &toggle_rc, COL_BTN); frame_rect(hdc, &toggle_rc, COL_BORDER);
@@ -1241,17 +1250,34 @@ mod gui {
                 u.hits.push((toggle_rc, Hit::Toggle(c.id.clone(), c.mcp_port)));
                 u.hits.push((stop_rc, Hit::Stop(c.id.clone(), c.mcp_port)));
 
-                // Row 2: Klon (konto) | Snap
-                let r2y1 = y + card_h - sc(42);
-                let r2y2 = y + card_h - sc(10);
-                let clone_rc = Rect { l: x + sc(10), t: r2y1, r: mid - sc(4), b: r2y2 };
-                let snap_rc = Rect { l: mid + sc(4), t: r2y1, r: x + card_w - sc(10), b: r2y2 };
-                fill_rect(hdc, &clone_rc, COL_BTN); frame_rect(hdc, &clone_rc, COL_BORDER);
-                draw_text(hdc, u.font_small, COL_TEXT, "Klon (konto)", clone_rc, 0x25);
+                // Row 2: Klon (konto) | Klon (pełny)
+                let r2y1 = y + card_h - sc(80);
+                let r2y2 = y + card_h - sc(48);
+                let clone_p_rc = Rect { l: x + sc(10), t: r2y1, r: mid - sc(4), b: r2y2 };
+                let clone_f_rc = Rect { l: mid + sc(4), t: r2y1, r: x + card_w - sc(10), b: r2y2 };
+                fill_rect(hdc, &clone_p_rc, COL_BTN); frame_rect(hdc, &clone_p_rc, COL_BORDER);
+                draw_text(hdc, u.font_small, COL_TEXT, "Klon (konto)", clone_p_rc, 0x25);
+                fill_rect(hdc, &clone_f_rc, COL_BTN); frame_rect(hdc, &clone_f_rc, COL_BORDER);
+                draw_text(hdc, u.font_small, COL_TEXT, "Klon (pełny)", clone_f_rc, 0x25);
+                u.hits.push((clone_p_rc, Hit::ClonePartial(c.id.clone())));
+                u.hits.push((clone_f_rc, Hit::CloneFull(c.id.clone())));
+
+                // Row 3: Snap (N) | Log | Folder
+                let r3y1 = y + card_h - sc(42);
+                let r3y2 = y + card_h - sc(10);
+                let w3 = (card_w - sc(28)) / 3;
+                let snap_rc = Rect { l: x + sc(10), t: r3y1, r: x + sc(10) + w3, b: r3y2 };
+                let log_rc = Rect { l: snap_rc.r + sc(4), t: r3y1, r: snap_rc.r + sc(4) + w3, b: r3y2 };
+                let dir_rc = Rect { l: log_rc.r + sc(4), t: r3y1, r: x + card_w - sc(10), b: r3y2 };
                 fill_rect(hdc, &snap_rc, COL_BTN); frame_rect(hdc, &snap_rc, COL_BORDER);
                 draw_text(hdc, u.font_small, COL_TEXT, &format!("Snap ({})", c.snap_count), snap_rc, 0x25);
-                u.hits.push((clone_rc, Hit::ClonePartial(c.id.clone())));
+                fill_rect(hdc, &log_rc, COL_BTN); frame_rect(hdc, &log_rc, COL_BORDER);
+                draw_text(hdc, u.font_small, COL_TEXT, "Log", log_rc, 0x25);
+                fill_rect(hdc, &dir_rc, COL_BTN); frame_rect(hdc, &dir_rc, COL_BORDER);
+                draw_text(hdc, u.font_small, COL_TEXT, "Folder", dir_rc, 0x25);
                 u.hits.push((snap_rc, Hit::Snapshot(c.id.clone(), c.mcp_port)));
+                u.hits.push((log_rc, Hit::OpenLog(c.id.clone())));
+                u.hits.push((dir_rc, Hit::OpenFolder(c.id.clone())));
             }
         }
 
@@ -1352,25 +1378,53 @@ mod gui {
                             std::thread::spawn(move || { let _ = clone_and_start(&st, &id, CloneMode::Partial, None); });
                             InvalidateRect(hwnd, null(), 0);
                         }
+                        Hit::CloneFull(id) => {
+                            std::thread::spawn(move || { let _ = clone_and_start(&st, &id, CloneMode::Full, None); });
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                        Hit::OpenLog(id) => {
+                            let p = st.lock().unwrap().instances.get(&id).map(|i| PathBuf::from(&i.data_dir).join("tinydroid.log"));
+                            if let Some(lp) = p.filter(|x| x.exists()) {
+                                let _ = Command::new("notepad.exe").arg(lp).spawn();
+                            }
+                        }
+                        Hit::OpenFolder(id) => {
+                            let p = st.lock().unwrap().instances.get(&id).map(|i| i.data_dir.clone());
+                            if let Some(dp) = p.filter(|x| !x.starts_with('(')) {
+                                let _ = Command::new("explorer.exe").arg(dp).spawn();
+                            }
+                        }
                         Hit::Snapshot(id, port) => {
-                            let txt = wide("Snapshot instancji:\n\n• TAK — zapisz nowy snapshot stanu\n• NIE — przywróć ostatni snapshot\n• ANULUJ — wróć");
-                            let cap = wide("Tinydroid Snapshot");
-                            let choice = MessageBoxW(hwnd, txt.as_ptr(), cap.as_ptr(), 0x23);
-                            if choice == 6 || choice == 7 {
+                            let (root, dir) = {
+                                let s = st.lock().unwrap();
+                                let Some(inst) = s.instances.get(&id) else { return 0; };
+                                (s.data_root.clone(), PathBuf::from(&inst.data_dir))
+                            };
+                            let snaps = storage::list_snapshots(&root, &id);
+                            let m = CreatePopupMenu();
+                            AppendMenuW(m, 0, 1, wide("+ Nowy snapshot (teraz)").as_ptr());
+                            if !snaps.is_empty() {
+                                AppendMenuW(m, 0x800, 0, null());
+                                for (i, sn) in snaps.iter().enumerate() {
+                                    let sub = CreatePopupMenu();
+                                    let base = 100 + i * 2;
+                                    AppendMenuW(sub, 0, base, wide("Przywróć").as_ptr());
+                                    AppendMenuW(sub, 0, base + 1, wide("Usuń").as_ptr());
+                                    let label = format!("{} ({:.1} MB)", sn.name, sn.size_bytes as f64 / 1048576.0);
+                                    AppendMenuW(m, 0x10, sub as usize, wide(&label).as_ptr());
+                                }
+                            }
+                            let mut pt = Pt::default();
+                            GetCursorPos(&mut pt);
+                            SetForegroundWindow(hwnd);
+                            let choice = TrackPopupMenu(m, 0x128, pt.x, pt.y, 0, hwnd, 0);
+                            DestroyMenu(m);
+                            if choice == 1 {
                                 std::thread::spawn(move || {
-                                    let (root, dir) = {
-                                        let s = st.lock().unwrap();
-                                        let Some(inst) = s.instances.get(&id) else { return; };
-                                        (s.data_root.clone(), PathBuf::from(&inst.data_dir))
-                                    };
                                     let _ = mcp_call(port, "quit", 600);
                                     std::thread::sleep(Duration::from_millis(250));
-                                    if choice == 6 {
-                                        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                                        let _ = storage::create_snapshot(&root, &id, &dir, &format!("snap-{ts}"));
-                                    } else if let Some(latest) = storage::list_snapshots(&root, &id).first() {
-                                        let _ = storage::restore_snapshot(&root, &id, &dir, &latest.name);
-                                    }
+                                    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                                    let _ = storage::create_snapshot(&root, &id, &dir, &format!("snap-{ts}"));
                                     let mut s = st.lock().unwrap();
                                     let bin = s.bin.clone();
                                     if let Some(inst) = s.instances.get_mut(&id) {
@@ -1380,6 +1434,32 @@ mod gui {
                                         inst.snap_count = storage::list_snapshots(&root, &id).len();
                                     }
                                 });
+                            } else if choice >= 100 {
+                                let idx = ((choice - 100) / 2) as usize;
+                                let is_del = (choice - 100) % 2 == 1;
+                                if let Some(sn) = snaps.get(idx) {
+                                    let name = sn.name.clone();
+                                    std::thread::spawn(move || {
+                                        if is_del {
+                                            let _ = storage::delete_snapshot(&root, &id, &name);
+                                            let mut s = st.lock().unwrap();
+                                            if let Some(inst) = s.instances.get_mut(&id) {
+                                                inst.snap_count = storage::list_snapshots(&root, &id).len();
+                                            }
+                                        } else {
+                                            let _ = mcp_call(port, "quit", 600);
+                                            std::thread::sleep(Duration::from_millis(300));
+                                            let _ = storage::restore_snapshot(&root, &id, &dir, &name);
+                                            let mut s = st.lock().unwrap();
+                                            let bin = s.bin.clone();
+                                            if let Some(inst) = s.instances.get_mut(&id) {
+                                                if let Ok(c) = spawn_process(&bin, &inst.data_dir, inst.adb_port, inst.mcp_port, &inst.proxy, &inst.extra_args, None) {
+                                                    inst.child = Some(c);
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
                             }
                         }
                     }

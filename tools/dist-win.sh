@@ -25,7 +25,7 @@ mkdir -p $D/image $S
 # Windows gives symbolic links only to administrators: a list of them instead
 (cd $I && find . -type l -printf '/%P\t%l\n') > $D/image/links.txt
 (cd $I && find . -type f -print0 | tar -cf - --null -T -) | tar -C $D/image -xf -
-cp target/x86_64-pc-windows-gnu/release/tinydroid.exe $D/$E; cp target/x86_64-pc-windows-gnu/release/tinydroid-manager.exe $D/tinydroid-manager.exe; cp target/x86_64-pc-windows-gnu/release/tinydroid-macro.exe $D/tinydroid-macro.exe; mkdir -p $D/macros; cp tools/mcp-native/*.macro $D/macros/ 2>/dev/null || true; cp NOTICE $D/NOTICE.txt; cp LICENSE $D/LICENSE.txt
+cp target/x86_64-pc-windows-gnu/release/tinydroid.exe $D/$E; cp target/x86_64-pc-windows-gnu/release/tinydroid-manager.exe $D/tinydroid-manager.exe; cp target/x86_64-pc-windows-gnu/release/tinydroid-macro.exe $D/tinydroid-macro.exe; mkdir -p $D/macros; cp tools/mcp-native/*.macro $D/macros/ 2>/dev/null || true; cp macro/README.md $D/README-macro.txt; cp tools/mcp-native/README.md $D/README-mcp.txt; cp NOTICE $D/NOTICE.txt; cp LICENSE $D/LICENSE.txt
 sed "s/tinydroid\.exe/$E/g; s/\$/\r/" host/win/README.txt > $D/README.txt; sed 's/$/\r/' host/win/Check.cmd > $D/Check.cmd
 cp target/tinydroid.dex $D/image/system/framework/; mkdir -p $D/image/system/app; cp target/home.apk $D/image/system/app/; cp java/icu/translit66l.dat $D/image/$I18N/; python3 -B tools/words.py $D/image
 # (an image that java.sh has not seen)
