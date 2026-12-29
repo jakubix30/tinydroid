@@ -99,7 +99,7 @@ When running multiple instances simultaneously, give each instance its own data 
 
 ## Upstream notes (root & services)
 
-- It has no replacement for Google's services, no root (`ro.debuggable=0`, `ro.secure=1`), and says honestly that it is Tinydroid. Apps that insist on a certified phone will not run.
+- It has no replacement for Google's services, no root (`ro.debuggable=0`, `ro.secure=1`), and says honestly that it is Tinydroid. Apps that insist on a certified phone will not run. For optional lightweight GMS package stubs (`--fake-gms`) and analysis of microG alternatives, see [docs/gms.md](docs/gms.md).
 - For network inspection, `--proxy URL` is built in, and host-side app data lives directly inside the `--data` folder.
 
 ## What works

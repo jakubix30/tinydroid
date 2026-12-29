@@ -1,6 +1,6 @@
 [package]
 name = "tinydroid-manager"
-version = "0.11.5-b"
+version = "0.11.5-c"
 edition = "2021"
 license = "PolyForm-Noncommercial-1.0.0"
 

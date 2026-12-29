@@ -188,13 +188,39 @@ public abstract class Pm extends IPackageManager.Stub {
     public int checkPermission(String perm, String pkg, int user) { return perm(perm, pkg); }
     public int checkUidPermission(String perm, int uid) { return uid == 1000 ? 0 : app == null ? -1 : perm(perm, app.packageName); }
 
+    private static boolean fakeGms() { return "1".equals(android.os.SystemProperties.get("debug.tinydroid.fake_gms", "0")); }
+    private static boolean isGmsPkg(String n) { return "com.google.android.gms".equals(n) || "com.android.vending".equals(n); }
+    private static ApplicationInfo fakeGmsApp(String n) {
+        ApplicationInfo ai = new ApplicationInfo();
+        ai.packageName = n;
+        ai.processName = n;
+        ai.enabled = true;
+        ai.uid = 1000;
+        ai.flags = ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_INSTALLED;
+        ai.targetSdkVersion = 30;
+        ai.sourceDir = ai.publicSourceDir = "/system/framework/tinydroid.dex";
+        ai.dataDir = "/data/user/0/" + n;
+        return ai;
+    }
+    private PackageInfo fakeGmsPkg(String n) {
+        PackageInfo pi = new PackageInfo();
+        pi.packageName = n;
+        boolean gms = "com.google.android.gms".equals(n);
+        pi.versionCode = gms ? 240000000 : 84000000;
+        pi.versionName = gms ? "24.00.00 (fake)" : "40.0.0 (fake)";
+        pi.firstInstallTime = pi.lastUpdateTime = installed;
+        pi.applicationInfo = fakeGmsApp(n);
+        return pi;
+    }
+
     public ApplicationInfo getApplicationInfo(String n, int flags, int user) {
         PackageParser.Package p = pkg(n);
-        return p == null ? null : PackageParser.generateApplicationInfo(p, flags | 0x2000 /* disabled until used */, st, 0);
+        if (p == null) return fakeGms() && isGmsPkg(n) ? fakeGmsApp(n) : null;
+        return PackageParser.generateApplicationInfo(p, flags | 0x2000 /* disabled until used */, st, 0);
     }
     public PackageInfo getPackageInfo(String n, int flags, int user) {
         PackageParser.Package p = pkg(n);
-        if (p == null) return null;
+        if (p == null) return fakeGms() && isGmsPkg(n) ? fakeGmsPkg(n) : null;
         ArraySet<String> g = new ArraySet<>();
         if ((flags & 0x1000) != 0) for (String s : p.requestedPermissions) if (perm(s, n) == 0) g.add(s);
         // as long as nobody says so, it does not matter whether a component could run before the user unlocks the phone
@@ -227,7 +253,7 @@ public abstract class Pm extends IPackageManager.Stub {
         if (app != null) for (PackageParser.Instrumentation i : app.instrumentation) if (target == null || target.equals(i.info.targetPackage)) l.add(PackageParser.generateInstrumentationInfo(i, flags));
         return new ParceledListSlice<>(l);
     }
-    public int getPackageUid(String n, int flags, int user) { return pkg(n) == null ? -1 : "android".equals(n) ? 1000 : UID; }
+    public int getPackageUid(String n, int flags, int user) { if (pkg(n) == null) return fakeGms() && isGmsPkg(n) ? 1000 : -1; return "android".equals(n) ? 1000 : UID; }
     public String[] getPackagesForUid(int uid) { return uid == UID && app != null ? new String[] { app.packageName } : uid == 1000 ? new String[] { "android" } : null; }
     // whoever gives a list gets as many answers
     public String[] getNamesForUids(int[] u) { String[] r = new String[u.length]; for (int i = 0; i < r.length; i++) r[i] = getNameForUid(u[i]); return r; }

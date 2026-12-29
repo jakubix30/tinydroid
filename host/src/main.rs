@@ -204,6 +204,7 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --mcp [PORT]     start native MCP HTTP/JSON-RPC server on localhost (default port 8088)
   --single         allow only one device per computer (original Tinydroid behavior)
   --tray           run in the background with a shared Windows system tray icon
+  --fake-gms       expose minimal PackageManager stubs for com.google.android.gms / com.android.vending (experimental, see docs/gms.md)
   --budget MB      give file pages back and pack unused memory above this (default 50)
   --no-pack        never pack memory
   --no-jit         never translate native code of apps, only interpret it (as TINYDROID_JIT=0 does)
@@ -255,6 +256,7 @@ fn main() {
             "--mcp-fds" => o.mfds = Some(v),
             "--single" => { o.single = true; i -= 1; }
             "--tray" => { o.tray = true; i -= 1; }
+            "--fake-gms" => { o.cfg.props.push(("debug.tinydroid.fake_gms".into(), "1".into())); i -= 1; }
             #[cfg(windows)]
             "--from" => o.from = v.parse().unwrap_or(0),
             #[cfg(windows)]
