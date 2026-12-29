@@ -103,7 +103,7 @@ impl Mcp {
                 }
             }
             if let Some(resp) = try_handle_http(&mut c.inp, m, &self.data, &mut open) {
-                c.out.extend_from_slice(resp.as_bytes());
+                c.out.extend_from_slice(&resp);
                 moved = true;
             }
             while !c.out.is_empty() {
@@ -146,7 +146,7 @@ fn http_response(status: &str, content_type: &str, body: &str) -> String {
     )
 }
 
-fn try_handle_http(inp: &mut Vec<u8>, m: &mut Machine, data_dir: &str, open: &mut Option<String>) -> Option<String> {
+fn try_handle_http(inp: &mut Vec<u8>, m: &mut Machine, data_dir: &str, open: &mut Option<String>) -> Option<Vec<u8>> {
     let hdr_end = inp.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&inp[..hdr_end]).into_owned();
     let mut lines = head.lines();
@@ -176,13 +176,51 @@ fn try_handle_http(inp: &mut Vec<u8>, m: &mut Machine, data_dir: &str, open: &mu
     // Restrict to localhost Host header
     let host_only = host.rsplit_once(':').map_or(host.as_str(), |x| x.0);
     if !host_only.is_empty() && !matches!(host_only, "localhost" | "127.0.0.1" | "[::1]") {
-        return Some(http_response("403 Forbidden", "text/plain", "localhost only"));
+        return Some(http_response("403 Forbidden", "text/plain", "localhost only").into_bytes());
     }
 
     if method == "OPTIONS" {
         return Some(
-            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n".into(),
+            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n".to_string().into_bytes(),
         );
+    }
+
+    if method == "GET" && path == "/thumb" {
+        // Fast uncompressed BGRA thumbnail (4x downscaled) for native Win32 StretchDIBits.
+        // Format: width (u32 LE), height (u32 LE), BGRA pixels (row-major, top-down).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+        let mut px = m.grab();
+        while px.is_none() && std::time::Instant::now() < deadline {
+            let d = m.step(8_000_000);
+            if d > 0 { std::thread::sleep(std::time::Duration::from_millis(8)); }
+            px = m.grab();
+        }
+        let Some(px) = px else {
+            return Some(http_response("503 Service Unavailable", "text/plain", "no frame").into_bytes());
+        };
+        let (sw, sh) = (m.size().0 as usize, m.size().1 as usize);
+        if sw == 0 || sh == 0 || px.len() < sw * sh {
+            return Some(http_response("503 Service Unavailable", "text/plain", "empty frame").into_bytes());
+        }
+        let step = 4usize.min(sw).min(sh).max(1);
+        let tw = (sw / step).max(1);
+        let th = (sh / step).max(1);
+        let body_len = 8 + tw * th * 4;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {body_len}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        );
+        let mut out = Vec::with_capacity(head.len() + body_len);
+        out.extend_from_slice(head.as_bytes());
+        out.extend_from_slice(&(tw as u32).to_le_bytes());
+        out.extend_from_slice(&(th as u32).to_le_bytes());
+        for y in 0..th {
+            let sy = y * step;
+            for x in 0..tw {
+                let c = px[sy * sw + x * step];
+                out.extend_from_slice(&[c as u8, (c >> 8) as u8, (c >> 16) as u8, 0xff]);
+            }
+        }
+        return Some(out);
     }
 
     if method == "GET" && (path == "/health" || path == "/") {
@@ -196,17 +234,17 @@ fn try_handle_http(inp: &mut Vec<u8>, m: &mut Machine, data_dir: &str, open: &mu
             env!("CARGO_PKG_VERSION"),
             json_escape(&m.vm.ext.fw.pkg)
         );
-        return Some(http_response("200 OK", "application/json", &info));
+        return Some(http_response("200 OK", "application/json", &info).into_bytes());
     }
 
     if method == "POST" && (path == "/mcp" || path == "/") {
         return match handle_jsonrpc(&body, m, data_dir, open) {
-            Some(resp) => Some(http_response("200 OK", "application/json", &resp)),
-            None => Some(http_response("202 Accepted", "application/json", "")),
+            Some(resp) => Some(http_response("200 OK", "application/json", &resp).into_bytes()),
+            None => Some(http_response("202 Accepted", "application/json", "").into_bytes()),
         };
     }
 
-    Some(http_response("404 Not Found", "application/json", "{\"error\":\"not found\"}"))
+    Some(http_response("404 Not Found", "application/json", "{\"error\":\"not found\"}").into_bytes())
 }
 
 fn handle_jsonrpc(raw: &str, m: &mut Machine, data_dir: &str, open: &mut Option<String>) -> Option<String> {

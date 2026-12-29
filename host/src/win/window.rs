@@ -849,7 +849,6 @@ pub fn hide_window() {
     let t = s();
     t.hidden = true;
     unsafe { ShowWindow(t.wnd, 0); }
-    trim_ram();
 }
 
 pub fn is_hidden() -> bool { s().hidden }
@@ -927,7 +926,7 @@ unsafe fn tray_event(ev: u32) {
                         }
                     }
                     1 => { ShowWindow(w, 9); SetForegroundWindow(w); if w == t.wnd { t.hidden = false; } }
-                    2 => { ShowWindow(w, 0); if w == t.wnd { t.hidden = true; trim_ram(); } }
+                    2 => { ShowWindow(w, 0); if w == t.wnd { t.hidden = true; } }
                     3 => { PostMessageW(w, TRAY_QUIT, 0, 0); }
                     _ => {}
                 }
