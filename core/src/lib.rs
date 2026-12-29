@@ -27,6 +27,7 @@ pub mod hands;
 #[path = "onehand.rs"]
 pub mod hands;
 pub mod facts;
+pub mod fall;
 pub mod fiber;
 pub mod front;
 pub mod gl;
@@ -37,6 +38,7 @@ pub mod heap;
 pub mod inflate;
 pub mod layouts;
 pub mod interp;
+pub mod keymap;
 pub mod lang;
 pub mod loader;
 pub mod machine;

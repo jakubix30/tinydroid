@@ -60,16 +60,25 @@ c.onpointerdown = e => { if (e.button) return; if (half) { $('t').blur(); $('t')
 c.onpointermove = e => down && say('t 2 ' + at(e));
 c.onpointerup = e => { if (down) { down = false; say('t 1 ' + at(e)); } };
 c.oncontextmenu = e => { e.preventDefault(); key(4); };
-c.addEventListener('wheel', e => { e.preventDefault(); const far = d => -Math.max(-120, Math.min(120, d)) * 1.4; say(`w ${at(e)} ${far(e.deltaX)} ${far(e.deltaY)} ${+(Math.abs(e.deltaY) + Math.abs(e.deltaX) >= 50)}`); }, { passive: false });
+// Chrome counts a wheel in pixels, Firefox in lines: one notch is 100 there and 3 here, so lines and pages are made pixels first
+c.addEventListener('wheel', e => { e.preventDefault(); const k = [1, 33, 400][e.deltaMode] || 1, far = d => -Math.max(-120, Math.min(120, d * k)) * 1.4; say(`w ${at(e)} ${far(e.deltaX)} ${far(e.deltaY)} ${+((Math.abs(e.deltaY) + Math.abs(e.deltaX)) * k >= 50)}`); }, { passive: false });
 const key = (k, m) => { say(`k 0 ${k} ${m || 0}`); say(`k 1 ${k} ${m || 0}`); };
 for (const b of document.querySelectorAll('[data-k]')) b.onclick = () => key(+b.dataset.k);
 const K = { Backspace: 67, Enter: 66, Tab: 61, Escape: 4, ArrowUp: 19, ArrowDown: 20, ArrowLeft: 21, ArrowRight: 22, Delete: 112, Home: 122, End: 123 };
-// without a text to write, letters are the keys of a keyboard: down and up, as games want them
-const G = { Space: 62, ShiftLeft: 59, ShiftRight: 60, ControlLeft: 113, ArrowUp: 19, ArrowDown: 20, ArrowLeft: 21, ArrowRight: 22, Enter: 66 };
-const code = e => /^Key[A-Z]$/.test(e.code) ? e.code.charCodeAt(3) - 65 + 29 : /^Digit\d$/.test(e.code) ? +e.code[5] + 7 : G[e.code];
-const ku = e => { const k = code(e); if (!typing && k && e.target !== $('t')) { e.preventDefault(); say(`k 1 ${k} ${e.shiftKey ? 1 : 0}`); } };
-const kd = e => { if (e.key === 'F10') { e.preventDefault(); say('meter'); return; } if (e.metaKey || e.altKey || e.isComposing || e.ctrlKey && e.code !== 'ControlLeft') return; const g = code(e); if (!typing && g && e.target !== $('t')) { e.preventDefault(); say(`k 0 ${g} ${e.shiftKey ? 1 : 0}`); return; } if (K[e.key]) { e.preventDefault(); key(K[e.key], e.shiftKey ? 1 : 0); $('t').value = last = ''; } else if (e.key.length === 1 && e.target !== $('t')) { e.preventDefault(); say('x ' + e.key); } };
-c.addEventListener('keydown', kd); c.addEventListener('keyup', ku); $('t').addEventListener('keydown', kd);
+// without a text to write, letters are the keys of a keyboard as well, as games want them: by what stands on the key, as in a window, and by its place where that is no letter of ours
+const G = { Space: 62, ShiftLeft: 59, ShiftRight: 60, ControlLeft: 113 };
+const code = e => {
+  if (K[e.key] || typing || e.target === $('t')) return K[e.key];
+  const l = e.key > '~' && /^Key[A-Z]$/.test(e.code) ? e.code[3] : e.key.toUpperCase();
+  return /^[A-Z]$/.test(l) ? l.charCodeAt(0) - 65 + 29 : /^Digit\d$/.test(e.code) ? +e.code[5] + 7 : G[e.code];
+};
+// a key is down for as long as somebody holds it, although it repeats, and comes up as what it went down as: one of the number pad may be another one by then
+const held = new Map(), which = e => e.code || e.key;
+// when somebody else gets the keys, nobody says any more that one comes up. (Nor does a Mac while Cmd is down)
+const rest = () => { for (const k of held.values()) say(`k 1 ${k} 0`); held.clear(); };
+const ku = e => { const k = held.get(which(e)); if (k) { e.preventDefault(); held.delete(which(e)); say(`k 1 ${k} ${+e.shiftKey}`); } if (e.key === 'Meta') rest(); };
+const kd = e => { if (e.key === 'F10') { e.preventDefault(); say('meter'); return; } if (e.key === 'F9' && e.ctrlKey && e.shiftKey) { e.preventDefault(); if (!e.repeat) key(139, 0x3001); return; } if (e.metaKey || e.altKey || e.isComposing || e.ctrlKey && e.code !== 'ControlLeft') return; const k = held.get(which(e)) || code(e); if (k) { e.preventDefault(); held.set(which(e), k); say(`k 0 ${k} ${+e.shiftKey}`); $('t').value = last = ''; } else if (e.key.length === 1 && e.target !== $('t')) { e.preventDefault(); say('x ' + e.key); } };
+for (const x of [c, $('t')]) { x.addEventListener('keydown', kd); x.addEventListener('keyup', ku); x.addEventListener('blur', rest); }
 $('r').onclick = () => { say('turn'); c.focus(); };
 $('w').onclick = () => { c.requestFullscreen(); c.focus(); };
 $('t').addEventListener('compositionstart', () => { half = true; last = $('t').value; say('c '); });

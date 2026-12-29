@@ -43,7 +43,7 @@ and open http://localhost:8080.
 
 **Browser**: the same runtime as WebAssembly, slower, without a JIT. See [building.md](docs/building.md).
 
-The packages ask once whether they may send a few numbers a day, such as the version and the most RAM used. [What is sent](docs/privacy.md)
+Once a day the packages report how well Tinydroid ran, which apps crashed, and what kind of computer it runs on. The home screen says so before anything is sent. [What is sent, and how to turn it off](docs/privacy.md)
 
 ## For app developers
 
@@ -112,7 +112,7 @@ Not there: camera, Bluetooth, Google Play and everything that needs it, 32-bit l
 
 ## Contributing
 
-An app that does not work is the most useful report there is: its name, where to get it, and the log. [CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and send a change. Tinydroid speaks English and Indonesian so far, and [another language is one text file](CONTRIBUTING.md#translating). [Documentation](docs/)
+An app that does not work is the most useful report there is: its name, where to get it, and the log. [CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and send a change. Tinydroid speaks English, Indonesian and Simplified Chinese so far, and [another language is one text file](CONTRIBUTING.md#translating). [Documentation](docs/)
 
 ## Support
 

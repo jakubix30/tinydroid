@@ -130,7 +130,7 @@ t_wine() {
   w "$EXE" w --adb $p > $O/w.log 2>&1 & a=$!
   ok "Wine: a window comes" "till 60 '[ \"\$(starts w)\" = 1 ] && adb connect 127.0.0.1:$p | grep -q connected.to && app home'" $O/w.log
   # those without a window end with 3; those with one bring the one that is there to the front, and give it what they were to open
-  l=(); r=(); w "$EXE" x1 --serve 0 > $O/x1.log 2>&1 & l+=($!); w "$e" x2 --serve 0 --from 1 --rose 000000010000000100000000000000000000000000000000 > $O/x2.log 2>&1 & l+=($!)
+  l=(); r=(); w "$EXE" x1 --serve 0 > $O/x1.log 2>&1 & l+=($!); w "$e" x2 --serve 0 --from 1 --rose 00000001000000010000000000000000000000000000000000000000 > $O/x2.log 2>&1 & l+=($!)
   w "$EXE" x3 > $O/x3.log 2>&1 & l+=($!); w "$e" x4 $i > $O/x4.log 2>&1 & l+=($!); for n in ${l[@]}; do wait $n; r+=($?); done
   ok "Wine: a second start (${r[*]})" "[ '${r[*]}' = '3 3 0 0' ] && [ -z \"\$(ls -d $T/x? 2> /dev/null)\" ]" $O/x1.log
   # one in a box, where the names are others, would have this lock. (Wine makes one of Linux from it; Python may print its own code when it fails, so it is a whole line that counts)

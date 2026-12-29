@@ -586,8 +586,8 @@ fn go(vm: &mut Vm, budget: u32, nudged: bool) -> NRes {
                 if told.on { told.add(if n >= super::gl::FIRST { ledger::GL } else { ledger::OWN }, from); }
                 let r = match r { Some(r) => r, None => {
                     c.cpu.pc -= 4;
-                    let said = super::trap::said();
-                    if !said.is_empty() { let why = format!("{said}, in {}, called from {}", hle::name(n), locate(vm, c.cpu.x[30])); return Err(die(vm, c, &why, &Stop::Hle(n))); }
+                    let (said, at) = super::trap::said();
+                    if !said.is_empty() { let why = format!("{said}, in {}, called from {}", hle::name(n), locate(vm, c.cpu.x[30])); let t = die(vm, c, &why, &Stop::Hle(n)); crate::fall::ours(vm, at); return Err(t); }
                     let s = Stop::Fault(super::trap::address());
                     if let Some(again) = super::signal::fault(vm, c, &s) { if again { return Err(Trap::Yield); } continue; }
                     let why = format!("in {}, called from {}", hle::name(n), locate(vm, c.cpu.x[30]));
@@ -614,7 +614,7 @@ fn go(vm: &mut Vm, budget: u32, nudged: bool) -> NRes {
 }
 /// One call of the kernel
 pub(crate) fn kernel(vm: &mut Vm, c: &mut Ctx, nr: u64, a: [u64; 6]) -> NRes {
-    let r = if reach(nr, &a) { super::trap::catch(|| syscall(vm, c, nr, a)).unwrap_or_else(|| { let s = super::trap::said(); if !s.is_empty() { vm.log(6, "native", &format!("syscall {nr}: {s}")); } Ok(-14i64 as u64) }) } else { Ok(-14i64 as u64) };
+    let r = if reach(nr, &a) { super::trap::catch(|| syscall(vm, c, nr, a)).unwrap_or_else(|| { let s = super::trap::said().0; if !s.is_empty() { vm.log(6, "native", &format!("syscall {nr}: {s}")); } Ok(-14i64 as u64) }) } else { Ok(-14i64 as u64) };
     // whoever writes to a pipe that nobody reads hears that, and a program that has not said what is to be done then ends. (An app gets the error alone: it holds this signal back)
     if matches!(r, Ok(x) if x as i64 == -32) && !vm.proc().exe.is_empty() && match nr { 64 | 66 | 71 | 76 => true, 206 => a[3] & 0x4000 == 0, 211 => a[2] & 0x4000 == 0, _ => false } { super::signal::send(vm, c.tid, c.tid, 13); }
     r
@@ -650,6 +650,7 @@ fn die(vm: &mut Vm, c: &mut Ctx, why: &str, s: &Stop) -> Trap {
     vm.log(6, "native", &r);
     if vm.t().realm != 0 { return Trap::Exit(128 + signal_of(s) as i32); }
     vm.proc().fell = signal_of(s) as i32;
+    let at = upper(vm, c);
     let low = c.cpu.sp;
     if let Some(f) = c.frames.pop() {
         f.resume(&mut c.cpu);
@@ -662,7 +663,10 @@ fn die(vm: &mut Vm, c: &mut Ctx, why: &str, s: &Stop) -> Trap {
         super::jni::env_plain(vm, c);
     }
     c.pend = Pend::None;
-    Trap::New("Ljava/lang/InternalError;", format!("native code stopped: {}", r.lines().next().unwrap_or("")))
+    let words = format!("native code stopped: {}", r.lines().next().unwrap_or(""));
+    // (one of our functions may have seen the fault before it happened: `null` in hle.rs)
+    crate::fall::told(vm, &words, if why.starts_with("SIGSEGV") { "SIGSEGV" } else { match signal_of(s) { 11 => "SIGSEGV", 4 => "SIGILL", 5 => "SIGTRAP", _ => "SIGABRT" } }, at);
+    Trap::New("Ljava/lang/InternalError;", words)
 }
 /// Native code was stopped, and what it had on its stack from `low` on is gone without having been cleaned up. If the thread's own data
 /// (pthread_setspecific) still has pointers to that, the next native method follows them into whatever is there by then. That is how fbjni, which comes
@@ -692,11 +696,9 @@ pub fn locate(vm: &mut Vm, a: u64) -> String {
     }
     format!("0x{a:x}")
 }
-pub fn report(vm: &mut Vm, c: &Ctx, s: &Stop) -> String {
-    let mut o = match s { Stop::Fault(a) => format!("SIGSEGV at 0x{a:x}"), Stop::Brk(n) => format!("SIGTRAP (brk {n})"), Stop::Undef(i) => format!("SIGILL (instruction {i:08x})"), s => format!("{s:?}") };
-    o.push_str(&format!(", pc {}", locate(vm, c.cpu.pc)));
-    o.push_str(&format!("\n    lr {}", locate(vm, c.cpu.x[30])));
-    let mut fp = c.cpu.x[29];
+/// Where native code stands: the place itself, where it goes back to, and along its frames whoever has called that
+fn trail(c: &Ctx) -> Vec<u64> {
+    let (mut v, mut fp) = (vec![c.cpu.pc, c.cpu.x[30]], c.cpu.x[29]);
     let (alt, mut sp) = (c.altstack.0..c.altstack.0 + c.altstack.1, c.cpu.sp);
     for _ in 0..24 {
         // (a handler with a stack of its own: behind it goes on what the signal has interrupted)
@@ -704,9 +706,22 @@ pub fn report(vm: &mut Vm, c: &Ctx, s: &Stop) -> String {
         if fp < 4096 || fp & 7 != 0 || fp < sp || fp > sp + (1 << 20) { break; }
         let Some((ra, next)) = super::trap::catch(|| (r64(fp + 8), r64(fp))) else { break };
         if ra == 0 { break; }
-        o.push_str(&format!("\n    at {}", locate(vm, ra)));
+        v.push(ra);
         fp = next;
     }
+    v
+}
+/// The same for somebody who has nothing but the app: the upper places that lie in a library, without that of C, which most faults come by
+fn upper(vm: &mut Vm, c: &Ctx) -> String {
+    let mut l: Vec<String> = super::trap::catch(|| trail(c).into_iter().map(|a| locate(vm, a)).collect()).unwrap_or_default();
+    l.retain(|p| p.split_once('+').is_some_and(|(n, _)| n.ends_with(".so") && n != "libc.so"));
+    l.dedup();
+    l.truncate(crate::fall::UPPER);
+    l.join(" ")
+}
+pub fn report(vm: &mut Vm, c: &Ctx, s: &Stop) -> String {
+    let mut o = match s { Stop::Fault(a) => format!("SIGSEGV at 0x{a:x}"), Stop::Brk(n) => format!("SIGTRAP (brk {n})"), Stop::Undef(i) => format!("SIGILL (instruction {i:08x})"), s => format!("{s:?}") };
+    for (i, a) in trail(c).into_iter().enumerate() { o.push_str(&format!("{} {}", [", pc", "\n    lr", "\n    at"][i.min(2)], locate(vm, a))); }
     for r in 0..8 { if r % 4 == 0 { o.push_str("\n    "); } let w = locate(vm, c.cpu.x[r]); o.push_str(&format!("x{r}={:x}{} ", c.cpu.x[r], if w.starts_with("0x") { String::new() } else { format!(" ({w})") })); }
     o
 }
@@ -1434,7 +1449,7 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
             if super::child::lone(vm) || nr == 94 && super::child::others(vm) { return super::child::exit(vm, c, Some(a[0] as i32 & 255)); }
             // (the first thread of a program has ended with pthread_exit: the program goes on until the last one has)
             if nr == 93 && c.tid == vm.main_tid && !vm.proc().exe.is_empty() { vm.t().wake_at = vm.host.now() + 20_000_000; return Err(Trap::Block(Wait::Sleep)); }
-            if nr == 94 { vm.log(6, "native", &format!("exit_group({}) from {}", a[0], "native code")); let r = report(vm, c, &Stop::Svc); vm.log(6, "native", &r); if a[0] as i32 != 0 && vm.t().realm == 0 { vm.ext.fw.cmds.push(format!("crash it closed itself, code {}", a[0] as i32)); } return Err(Trap::Exit(a[0] as i32)); }
+            if nr == 94 { vm.log(6, "native", &format!("exit_group({}) from {}", a[0], "native code")); let r = report(vm, c, &Stop::Svc); vm.log(6, "native", &r); if a[0] as i32 != 0 && vm.t().realm == 0 { let at = upper(vm, c); crate::fall::closed(vm, a[0] as i32, at); vm.ext.fw.cmds.push(format!("crash it closed itself, code {}", a[0] as i32)); } return Err(Trap::Exit(a[0] as i32)); }
             // (whoever waits for its end looks at once at what it has written)
             if !c.late.is_empty() { super::jni::settle(vm, c); }
             if c.clear_tid != 0 { let p = c.clear_tid; w32(p, 0); wake_futex(vm, p, 1); }

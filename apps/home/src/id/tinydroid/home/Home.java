@@ -12,6 +12,7 @@ import android.view.*;
 import android.widget.*;
 import java.util.*;
 import tinydroid.Apps;
+import tinydroid.Browse;
 import tinydroid.Stats;
 import tinydroid.Sys;
 
@@ -77,7 +78,7 @@ public class Home extends Activity {
         reload();
     }
 
-    @Override protected void onResume() { super.onResume(); h.post(tick); h.post(meter); h.postDelayed(stats, Stats.ask() ? 200 : 1500); }
+    @Override protected void onResume() { super.onResume(); h.post(tick); h.post(meter); h.postDelayed(stats, Stats.untold() ? 200 : 1500); }
     @Override protected void onPause() { super.onPause(); h.removeCallbacks(tick); h.removeCallbacks(meter); h.removeCallbacks(stats); }
     @Override public void onBackPressed() { }
 
@@ -97,15 +98,28 @@ public class Home extends Activity {
         h.postDelayed(this, 2000);
     } };
 
-    private AlertDialog question;
-    /** Asks once whether statistics may be sent, and sends them if somebody has agreed. Whoever closes the question has said no. It comes early, before a finger is on its way to an app. */
+    private AlertDialog notice;
+    /** Says once that statistics are sent, and where it is written what is in them and how to turn them off. Nothing goes out before somebody has closed it. It comes early, before a finger is on its way to an app. */
     final Runnable stats = () -> {
-        if (!Stats.ask()) { Stats.send(); return; }
-        if (question != null && question.isShowing()) return;
-        question = new AlertDialog.Builder(this).setTitle(tr("Help improve Tinydroid?"))
-            .setMessage(tr("Tinydroid can send a few numbers once a day: a random ID, its version, Windows or Linux, the most RAM it used, frames per second and the number of crashes. It never sends the names of your apps, your accounts or your files. You can change this in Settings."))
-            .setPositiveButton(tr("Send"), (d, i) -> Stats.on(true)).setNegativeButton(tr("Don't send"), (d, i) -> Stats.on(false)).setOnCancelListener(d -> Stats.on(false)).show();
+        if (!Stats.untold()) { Stats.send(); return; }
+        if (notice != null && notice.isShowing()) return;
+        notice = new AlertDialog.Builder(this).setTitle(tr("Tinydroid sends statistics"))
+            .setMessage(tr("Once a day Tinydroid reports how well it ran, which apps crashed, and what kind of computer it runs on. This helps us fix problems.")).setView(more(this, 24))
+            .setPositiveButton(android.R.string.ok, null).setOnDismissListener(d -> Stats.on(true)).show();
+        // Enter is for the button, although the link stands before it
+        Button ok = notice.getButton(AlertDialog.BUTTON_POSITIVE);
+        ok.setFocusedByDefault(true); ok.requestFocus();
     };
+    /** The page about that, for the browser of this computer. Whoever opens it has not answered the notice, which is still there when they come back. `side`: how far from the edges it stands */
+    static TextView more(Activity a, int side) {
+        float k = a.getResources().getDisplayMetrics().density;
+        TextView t = new TextView(a);
+        t.setText(tr("What is sent, and how to turn it off")); t.setTextSize(15); t.setTextColor(Browse.BLUE); t.setPaintFlags(t.getPaintFlags() | Paint.UNDERLINE_TEXT_FLAG);
+        t.setGravity(Gravity.CENTER_VERTICAL); t.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START); t.setMinHeight(Math.round(48 * k)); t.setPadding(Math.round(side * k), 0, Math.round(side * k), 0);
+        t.setBackground(new RippleDrawable(android.content.res.ColorStateList.valueOf(0x1f1f57c3), null, new ColorDrawable(-1)));
+        t.setOnClickListener(v -> Sys.host("url " + Stats.PAGE));
+        return t;
+    }
 
     /** Show what is known, then look into new files one at a time. */
     void reload() {

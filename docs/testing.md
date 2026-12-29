@@ -38,8 +38,9 @@ The [rule about automation](usage.md#what-tinydroid-does-not-do-and-why) holds f
 | `tests/adb.sh target/quick/tinydroid image` | the real `adb` against the device |
 | `P=quick tests/split.sh` | apps that consist of several APKs, in all kinds of archives |
 | `tests/link.sh target/quick/tinydroid image` | an app that signs in through the browser of the computer |
-| `tests/stats.sh target/quick/tinydroid image` | statistics: asked once, sent only after a yes, once a day, and only what [privacy.md](privacy.md) says |
+| `tests/stats.sh target/quick/tinydroid image` | statistics: the home screen says once that they are sent, nothing is written down or goes out before that or when they are off, then once a day, and only what [privacy.md](privacy.md) says; what is told about crashes of all kinds, and that apps cannot read it; with the Windows program under Wine if it is there |
 | `tests/away.sh target/quick/tinydroid image` | apps that go away, come back, or crash |
+| `tests/keys.sh target/quick/tinydroid image` | keys that stand for fingers and for other keys, also those of the pages in a browser, and of the Windows program under Wine if it is there |
 | `tests/restart.sh target/quick/tinydroid image` | an app that ends its process and starts itself again |
 | `P=quick tests/kill.sh 5` | what is on the disk after the process was killed |
 | `tests/full.sh`, as root | databases on a disk that is full |
@@ -102,6 +103,7 @@ A development build takes a script, and shows no window then:
 | `idle 5000` | until there is nothing to do, or so many ms |
 | `until NAME 20000` | until a window with this in its name has been drawn, or so many ms |
 | `tap X Y`, `swipe X Y X2 Y2 MS`, `text WORDS`, `key 4` | a finger and a keyboard; the numbers of keys are those of `KeyEvent`: 4 is Back, 3 is Home |
+| `board 0 51`, `board 1 51` | a key goes down, or comes up, as at the window: it does what somebody has chosen for it in this app |
 | `app org.example.app` | open another app that is installed |
 | `shot FILE.png` | a picture of the screen |
 | `views` | the tree of views |

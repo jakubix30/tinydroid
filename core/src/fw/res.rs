@@ -503,7 +503,7 @@ impl Layer {
 pub struct Theme { pub am: usize, top: Layer, pub flags: u32 }
 impl Theme {
     pub fn new(am: usize) -> Theme { Theme { am, ..Default::default() } }
-    pub fn assets(&self) -> &'static mut Assets { unsafe { &mut *(self.am as *mut Assets) } }
+    pub fn assets(&self) -> &'static mut Assets { super::assets::am(self.am as i64) }
     pub fn clear(&mut self) { self.top = Layer::default(); self.flags = 0; }
     /// Say the same as `t`, which has nothing of its own afterwards
     pub fn copy(&mut self, t: &mut Theme) {

@@ -19,19 +19,29 @@ fn n32(d: &[u8], o: usize) -> i64 { d.get(o..o + 4).map_or(0, |b| i32::from_be_b
 /// A time zone, from when until when this holds, seconds east of Greenwich, and how people there write it: WIB, CEST
 #[derive(Default)]
 pub struct Zone { name: String, from: i64, to: i64, pub off: i64, pub short: String }
+impl Zone {
+    /// Does it answer this question?
+    fn holds(&self, name: &str, at: i64) -> bool { self.name == name && at >= self.from && at < self.to }
+    /// Nobody could say, and that answers no other question: a file that cannot be opened now may be there a moment later, and nobody shall go by the clock of Greenwich until the zone changes.
+    fn unknown(name: String) -> Zone { Zone { name, short: "UTC".into(), ..Default::default() } }
+}
+/// The file with the rules. It is mapped once, because a map stays as long as the program: who reads dates of summer and winter in turns would have one more each time.
+fn file(vm: &mut Vm) -> Option<&'static [u8]> {
+    if vm.ext.fw.rules.is_none() { vm.ext.fw.rules = vm.ext.files.map_file(RULES); }
+    vm.ext.fw.rules
+}
 /// That of the device, at `at` (seconds since 1970). The one that was asked for last is kept.
 pub fn here(vm: &mut Vm, at: i64) -> &Zone {
     let name = vm.props.iter().find(|p| p.0 == "persist.sys.timezone").map_or("", |p| p.1.as_str());
-    let z = &vm.ext.fw.zone;
-    if z.name != name || at < z.from || at >= z.to {
+    if !vm.ext.fw.zone.holds(name, at) {
         let name = name.to_string();
-        vm.ext.fw.zone = vm.ext.files.map_file(RULES).and_then(|d| rules(d, &name, at)).unwrap_or(Zone { name, from: i64::MIN, to: i64::MAX, off: 0, short: "UTC".into() });
+        vm.ext.fw.zone = file(vm).and_then(|d| rules(d, &name, at)).unwrap_or_else(|| Zone::unknown(name));
     }
     &vm.ext.fw.zone
 }
 pub fn offset(vm: &mut Vm, at: i64) -> i64 { here(vm, at).off }
 /// Is there such a zone?
-fn known(vm: &mut Vm, name: &str) -> bool { vm.ext.files.map_file(RULES).is_some_and(|d| rules(d, name, 0).is_some()) }
+fn known(vm: &mut Vm, name: &str) -> bool { file(vm).is_some_and(|d| rules(d, name, 0).is_some()) }
 fn rules(d: &[u8], name: &str, at: i64) -> Option<Zone> {
     let (index, data) = (n32(d, 12) as usize, n32(d, 16) as usize);
     crate::mem::at(d, 0, data);
@@ -64,6 +74,15 @@ fn near(m: i32) -> String { match m { 210 => "Asia/Tehran".into(), 270 => "Asia/
 
 #[cfg(test)]
 mod tests {
+    /// What nobody could say is looked up again, and what is known holds from one change of the clocks to the next.
+    #[test]
+    fn again() {
+        let z = super::Zone::unknown("Asia/Kathmandu".into());
+        assert!(!z.holds("Asia/Kathmandu", 0) && !z.holds("Asia/Kathmandu", 1_600_000_000));
+        let z = super::Zone { name: "Europe/Berlin".into(), from: 5, to: 9, ..Default::default() };
+        assert_eq!([4, 5, 8, 9].map(|t| z.holds("Europe/Berlin", t)), [false, true, true, false]);
+        assert!(!z.holds("Asia/Jakarta", 6));
+    }
     /// Needs a system image: TINYDROID_SYS=<image>
     #[test]
     fn clocks() {

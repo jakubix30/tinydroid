@@ -62,6 +62,7 @@ fn skipped() -> u64 { SKIPPED.load(std::sync::atomic::Ordering::Relaxed) }
 impl Host for H {
     fn turned(&mut self, w: i32, h: i32) { match &mut self.view { View::Nowhere => {} View::Page(_, s) => *s = (w, h), #[cfg(windows)] View::Window => os::window::turned(w, h) } }
     fn game(&mut self, on: bool) { os::game(on) }
+    fn runs(&mut self, app: &str, version: &str, own: bool) { tally::runs(app, version, own) }
     fn crowd(&mut self, on: bool) { if on { os::crowd() } }
     fn ready(&mut self) -> bool { match &self.view { View::Nowhere => true, View::Page(w, _) => w.borrow().ready(), #[cfg(windows)] View::Window => os::window::ready() } }
     fn show(&mut self, all: &IRect, part: &IRect, px: &[u8], stride: usize, _more: bool) { match &self.view { View::Nowhere => {} View::Page(w, s) => w.borrow_mut().show(*s, all, part, px, stride), #[cfg(windows)] View::Window => os::window::show(all, part, px, stride, _more) } }
@@ -196,7 +197,7 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
                    An archive (.xapk .apks .apkm .zip) is installed for good, a folder with base.apk and its parts is used where it is
   --net            let apps use the network of this computer
   --proxy URL      reach it through an HTTP proxy
-  --no-stats       send no statistics in this run, and do not ask about them (docs/privacy.md)
+  --no-stats       send no statistics in this run (docs/privacy.md); --no-telemetry is the same
   --share DIR      a folder of this computer that apps see as /sdcard/Computer
   --sim CC         a SIM card from this country, e.g. id or my, to try apps with (default: no card)
   --adb [PORT]     let adb of this computer connect to port 5555 or another one; --no-adb: do not
@@ -218,13 +219,13 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --script \"...\"  headless: wait ms; tap x y; swipe x y x y ms; key n; text s; rotate 0|1; shot f.png; mem.
                    What touches or reads an app (tap, swipe, key, text ...) works for apps under development (android:debuggable)
   --log 2..7       least important message to print";
-struct Opt { link: Option<String>, speaks: Option<String>, console: bool, single: bool, tray: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<u32>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, mcp: Option<u16>, mfds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
+struct Opt { link: Option<String>, speaks: Option<String>, console: bool, single: bool, tray: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<(u32, u32)>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, mcp: Option<u16>, mfds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
 /// The kinds of --trace, by name
 fn traces(v: &str) -> u32 { v.split(',').map(|t| match t { "class" => T_CLASS, "call" => T_CALL, "exc" => T_EXC, "native" => T_NATIVE, "gc" => T_GC, "thread" => T_THREAD, "jni" => T_JNI, "svc" => T_SVC, "step" => T_STEP, "slow" => T_SLOW, _ => 0 }).fold(0, |x, y| x | y) }
 fn main() {
     // a panic that nobody waits for ends all of it, whichever thread it is in
     let tell = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |i| if !tinydroid_core::a64::trap::heard(i) { tell(i); std::process::abort() }));
+    std::panic::set_hook(Box::new(move |i| if !tinydroid_core::a64::trap::heard(i) { tell(i); tally::panicked(i); std::process::abort() }));
     os::init();
     #[cfg(all(feature = "trace", unix))]
     if std::env::var("TINYDROID_HEAP").is_ok() { prof::begin(); }
@@ -268,7 +269,7 @@ fn main() {
             "--probe" => probe = Some(v),
             #[cfg(windows)]
             "--offline" => { off = true; i -= 1; }
-            "--no-stats" => { tally::off(); i -= 1; }
+            "--no-stats" | "--no-telemetry" => { tally::off(); i -= 1; }
             "--dpi" => o.cfg.dpi = v.parse().unwrap(),
             "--fps" => o.cfg.props.push(("tinydroid.fps".into(), v.parse::<u32>().unwrap_or(0).to_string())),
             "--console" => { o.console = true; i -= 1; }
@@ -452,8 +453,8 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     for a in &o.apps { let p = std::path::Path::new(a); let mut n = p.file_stem().map_or("app".into(), |x| x.to_string_lossy().into_owned()); if n == "base" { n = p.parent().and_then(|x| x.file_name()).map_or(n, |x| x.to_string_lossy().into_owned()); } lend(&mut fs, a, &n); }
     if !lent.is_empty() { o.cfg.props.push(("tinydroid.lent".into(), lent.join("/"))); }
     if let Some(g) = &o.open { guest = g.clone(); }
-    // (only the home screen gets to know the key)
-    if let (Some(s), true) = (tally::begin(&o.data), guest.is_empty()) { o.cfg.props.push(("tinydroid.stats".into(), s)); }
+    // (only the home screen gets to know the key, and sees what waits to be sent)
+    if let (Some(s), true) = (tally::begin(&o.data), guest.is_empty()) { o.cfg.props.push(("tinydroid.stats".into(), s)); vault::HOME.store(true, std::sync::atomic::Ordering::Relaxed); }
     card::of(&o.data, apk(&guest));
     if !raw.is_empty() {
         // plain runtime: --raw LMain; file.dex
@@ -513,7 +514,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
                 if let Event::Other(s) = &e { if s.starts_with("spots ") { *spots.borrow_mut() = s.clone(); continue; } }
                 println!("{:7.3} {:?}", t0.elapsed().as_secs_f64(), e);
                 if let Event::Drawn(n) = &e { fell(m, None); drawn.borrow_mut().push_str(n); if first.get().1 == 0 { first.set((m.vm.host.now(), os::spent())); } }
-                let to = match e { Event::Home => String::new(), Event::Open(x) => x, Event::Crash(_) => { tally::crashed(); continue; } _ => continue };
+                let to = match e { Event::Home => String::new(), Event::Open(x) => x, Event::Crash(_) => { tally::crashed(m, false); continue; } _ => continue };
                 // one app at a time: the next one gets a process without any past
                 let left = end.saturating_sub(m.vm.host.now()) / 1_000_000;
                 let rest = std::iter::once(format!("wait {left}")).chain(cmds[at.get() + 1..].iter().cloned()).collect::<Vec<_>>().join("; ");
@@ -619,6 +620,8 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
             "game" => { m.game(w.get(1).copied().unwrap_or("on")); run_for(&mut m, 50, false); }
             // held another way, for apps that do not mind
             "rotate" => { m.turn(w.get(1).copied().unwrap_or("")); run_for(&mut m, 100, false); }
+            // the keyboard of whoever sits at the window: down (0) or up (1), and what the key does in this app
+            "board" => { hand!().board(f(1) as i32, f(2) as i32, f(3) as i32); run_for(&mut m, 30, false); }
             "hold" => { hand!().key(0, f(1) as i32); run_for(&mut m, f(2) as u64, false); hand!().key(1, f(1) as i32); run_for(&mut m, 30, false); }
             "views" => { hand!().tell("Ltinydroid/Look;", "views(Ljava/lang/String;)V", c[5..].trim()); run_for(&mut m, 100, false); }
             "trim" => m.vm.trim_memory(),
@@ -910,7 +913,7 @@ fn details() -> &'static str { tr!("The details are in the storage folder, in th
 /// An app has crashed (which, why; without a reason it did not answer any more and opens again): its process ends in a moment, so the next one, which is the home screen, tells the user.
 fn fell(m: &mut Machine, what: Option<(&str, &str)>) {
     if let Some((app, why)) = what {
-        tally::crashed();
+        tally::crashed(m, why.is_empty());
         let at = apk(app);
         // what it is called on the home screen, if that has ever looked into it
         let known = at.get(1..).and_then(|k| m.vm.ext.files.slurp(&format!("/data/system/apps/{}.txt", k.replace('/', "-")))).and_then(|t| String::from_utf8_lossy(&t).lines().nth(2).map(String::from)).filter(|n| !n.is_empty());
@@ -933,11 +936,11 @@ fn window(o: Opt, mut m: Machine, guest: String, t0: std::time::Instant, sound: 
     let (mut behind, mut heavy) = (0u32, false);
     let mut close: Option<std::time::Instant> = None;
     // what became of the app before this one
-    let mut died = o.died.as_ref().map(|c| tr!("The app stopped while opening (code {0}).", c)).or_else(|| Some(match (o.rose? == os::STUCK, o.open.is_some()) {
+    let mut died = o.died.as_ref().map(|c| tr!("The app stopped while opening (code {0}).", c)).or_else(|| Some(match (o.rose?.0 == os::STUCK, o.open.is_some()) {
         (true, true) => tr!("The app got stuck and was opened again."), (true, false) => tr!("The app got stuck."),
         (false, true) => tr!("The app stopped because of an error and was opened again."), (false, false) => tr!("The app stopped because of an error."),
     }.to_string()));
-    if died.is_some() { tally::crashed(); }
+    if let Some((code, at)) = o.died.as_ref().map(|c| (u32::from_str_radix(c, 16).unwrap_or(0), 0)).or(o.rose) { tally::broke(code, at); }
     let mut talk = if o.console { console::Talk::new(&mut m, o.from) } else { None };
     // what this process was started with, without what was for it alone
     let same = || { let (mut v, mut a) = (vec![], std::env::args().skip(1)); while let Some(x) = a.next() { if ["--open", "--age", "--from", "--adb-fds", "--mcp-fds", "--died", "--rose"].contains(&x.as_str()) { a.next(); } else if x == "--link" { break; } else { v.push(x); } } v };
@@ -954,6 +957,7 @@ fn window(o: Opt, mut m: Machine, guest: String, t0: std::time::Instant, sound: 
         if let Some(a) = adb { a.finish(m); v.push("--adb-fds".into()); v.push(a.keep()); }
         if let Some(s) = mcp_srv { v.push("--mcp-fds".into()); v.push(s.keep()); }
         leave(m);
+        tally::next(m, apk(to));
         std::env::set_var("TINYDROID_LEFT", format!("{from} {}", w::ms()));
         w::next(&v)
     };

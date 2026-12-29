@@ -37,7 +37,7 @@ public abstract class Pm extends IPackageManager.Stub {
 
     PackageParser.Package install(String path) throws Exception {
         PackageParser.Package p = read(path);
-        Sys.setPackage(p.packageName, Bundles.base(path));
+        Sys.setPackage(p.packageName, p.mVersionName, Bundles.base(path));
         granted.addAll(grants(p.packageName));
         installed = new File(path).lastModified();
         return app = p;

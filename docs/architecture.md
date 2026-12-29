@@ -23,6 +23,7 @@ This document explains the ideas and says in which files they are. [Building](bu
 | `core/src/pack/`, `host/src/cold.rs` | memory compression |
 | `core/src/adb/` | adb, the shell and its commands |
 | `core/src/machine.rs` | the device as a whole; what a host calls |
+| `core/src/keymap.rs` | keys that stand for fingers in games, as somebody has chosen them for each app |
 | `java/tinydroid/` | system services: `Boot` start, `Pm` packages, `Atm` activities, `Am` processes, `Wm` windows, `Media`, `Installer`, `Settings` and others |
 | `apps/home/` | home screen, file manager, settings page |
 | `lang/` | what Tinydroid says, in other languages than English |
@@ -378,6 +379,7 @@ Tinydroid is for one person at a window and for developing apps. Some limits bel
 
 - One device per computer (`host/src/one.rs`). A second start brings the first one to the front or ends with a message, whichever user, folder or copy of the program it comes from.
 - What a program does to an app (taps, keys, text, a random monkey, reading its views) works only while the app in front is debuggable or belongs to Tinydroid (`core/src/robot.rs`). This holds for adb and for scripts in the same way.
+- Keys that stand for fingers (`core/src/keymap.rs`) do so for the keyboard of whoever sits at the window. One press is one finger, and nothing there repeats or waits. What a program sends does not come through there.
 - No root, and no data of other apps through adb, unless they are debuggable.
 - The device says what it is. It does not take the name of another phone, it does not claim that a store installed an app, and it reports no check as passed that was not made.
 
@@ -400,6 +402,7 @@ The system image is one pack of blocks of 32 KiB that are compressed separately 
 - If the main thread of an app does not take a touch for 10 seconds, Tinydroid offers to open the app again, as Android does (`Machine::listens`).
 - Windows ends a program that frees a block with the wrong size, Linux says nothing. With `TINYDROID_STRICT_HEAP=1` every block is checked (`core/src/strict.rs`; always in `cargo test`).
 - If an app ends with an error, the log has its last 60 events with files and the network.
+- With statistics on, the crash is also described for them: its kind and up to three places in the code. Both are taken where the runtime knows them (`core/src/fall.rs`), never out of a message, which may hold a name or a link. They wait in `data/system/tally`, hidden from apps (`host/src/tally.rs`), until the home screen sends them (`Stats.java`, [privacy.md](privacy.md)). On Windows the next process writes down how the one before it broke.
 
 The log explains slow frames without any tools, also in released versions, and only if there is something to say:
 

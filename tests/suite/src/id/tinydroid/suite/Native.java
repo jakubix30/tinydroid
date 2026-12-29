@@ -24,7 +24,7 @@ class Native {
     static native int mail(int what);
     static native int followup(int[] a, int[] b, int n);
     static native int followupEnd(int[] a);
-    static native int keep(); static native int givenBack(long queue);
+    static native int keep(); static native int givenBack(long queue); static native int lockAssets(android.content.res.AssetManager m);
     @CriticalNative static native long bare(int a, long b, float c, double d, int e, long f, int g, int h, int i, int j, long k);
     @CriticalNative static native double third(double x);
     static native int register(); static native boolean describe(Runnable r); static native int letters();
@@ -101,6 +101,7 @@ class Native {
         s.test("letters beyond ASCII in the C library", () -> Suite.eq(Integer.toHexString(letters()), "1ffff"));
         s.test("native code describes what came out of a proxy", () -> Suite.eq(describe((Runnable) java.lang.reflect.Proxy.newProxyInstance(Native.class.getClassLoader(), new Class<?>[] { Runnable.class }, (p, m, a) -> { throw new IllegalStateException("this one is described"); })), true));
         s.test("a library that needs only libandroid", () -> { System.loadLibrary("keep"); Suite.eq(keep(), 7); });
+        s.test("native code takes the lock of the assets itself", () -> { System.loadLibrary("keep"); for (int k = 0; k < 2; k++) { Suite.eq(lockAssets(s.getAssets()), 0); Suite.eq(s.getString(android.R.string.ok).isEmpty(), false); } });
         s.test("an event that native code reads after it has given it back", () -> {
             System.loadLibrary("keep");
             java.util.concurrent.LinkedBlockingQueue<Object> got = new java.util.concurrent.LinkedBlockingQueue<>();

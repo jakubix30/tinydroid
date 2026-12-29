@@ -250,6 +250,7 @@ public final class Apps {
         forget(a);
         Accounts.gone(a.pkg);
         Sync.gone(a.pkg);
+        Keymap.delete(a.pkg);
         rm(new File(a.file)); rm(new File(Bundles.OBB, a.pkg));
         turn++;
         Sys.host("removed " + a.file);

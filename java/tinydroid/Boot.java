@@ -45,9 +45,10 @@ public final class Boot {
             try {
                 Throwable c = e;
                 for (int i = 0; i < 100 && c.getCause() != null && c.getCause() != c; i++) c = c.getCause();
+                Sys.thrown(c);
                 Probe.crashed(c.toString());
                 Sys.host("crash " + c + (c.getStackTrace().length > 0 ? " at " + c.getStackTrace()[0] : ""));
-            } catch (Throwable x) { Sys.host("crash " + e.getClass().getName()); } finally { Runtime.getRuntime().halt(10); }
+            } catch (Throwable x) { Sys.thrown(e); Sys.host("crash " + e.getClass().getName()); } finally { Runtime.getRuntime().halt(10); }
         });
         // (the name of a file may have spaces)
         int sp = arg.indexOf(" intent:");
