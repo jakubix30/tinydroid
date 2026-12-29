@@ -27,7 +27,7 @@ An app that somebody is using takes more than one that waits: 25 MB on average o
 
 It is experimental. Most of the open-source apps we tried work, some do not: see [what works](#what-works).
 
-> **Fork notice (`jakubix30/tinydroid`):** This fork removes the default one-device-per-computer restriction (multiple instances run side by side by default; pass `--single` to restore the original lock) and adds two MCP integrations: a built-in native MCP HTTP/JSON-RPC server (`--mcp [PORT]`) and a standalone `adb` MCP stdio wrapper (`tools/mcp-adb/`). See [Multiple instances & MCP](#multiple-instances-and-mcp) below.
+> **Fork notice (`jakubix30/tinydroid`):** This fork removes the default one-device-per-computer restriction (multiple instances run side by side by default; pass `--single` to restore the original lock), adds a shared Windows system tray mode (`--tray`), a built-in native MCP HTTP/JSON-RPC server (`--mcp [PORT]`), a standalone `adb` MCP stdio wrapper (`tools/mcp-adb/`), a macro bot (`tools/mcp-native/macro.mjs`), and a multi-instance live-preview Manager (`tools/manager/`). See [Multiple instances, tray & MCP](#multiple-instances-tray-and-mcp) below.
 
 ## Get it
 
@@ -64,22 +64,34 @@ Emulators run a whole phone: a kernel, its drivers, some hundred processes. Tiny
 
 The details are in [an architecture document](docs/architecture.md).
 
-## Multiple instances and MCP
+## Multiple instances, tray and MCP
 
 This fork runs **multiple Tinydroid instances by default**. Pass `--single` to restore the original one-device-per-computer lock.
 
 When running multiple instances simultaneously, give each instance its own data folder and ports:
 
-    tinydroid.exe --data D:\td\inst1 --adb 5555 --mcp 8088
-    tinydroid.exe --data D:\td\inst2 --adb 5557 --mcp 8089
+    tinydroid.exe --data D:\td\inst1 --adb 5555 --mcp 8088 --tray
+    tinydroid.exe --data D:\td\inst2 --adb 5557 --mcp 8089 --tray
 
-Two MCP integrations are included:
+### Shared system tray (`--tray`, Windows)
+- Starts hidden and keeps running fully in the background (MCP, ADB, macros, WebView).
+- Only **one** shared tray icon is created across all `--tray` instances (no duplicates).
+- Right-clicking the tray icon lists every running Tinydroid instance (`Show` / `Hide`), plus **Show All**, **Hide All**, and **Quit All**.
+- Clicking `X` on a `--tray` window hides it back to the tray.
+
+### Multi-instance Manager (`tools/manager/`)
+    $env:TINYDROID_BIN = "C:\path\to\tinydroid-v0.11.6.exe"
+    node tools/manager/server.mjs
+Open http://127.0.0.1:8090 to see live PNG previews, RAM/package info, start new `--tray` instances, and click any preview to pop its window out of the tray.
+
+### MCP integrations & macro bot
 
 1. **Native MCP (built into `tinydroid`, `--mcp [PORT]`, default `8088`)**
    - HTTP/JSON-RPC 2.0 endpoint on `http://127.0.0.1:<port>/mcp` (health check at `/health`).
-   - Direct framebuffer `screenshot`, `tap`, `touch`, `swipe`, `key`, `press_key`, `home`, `back`, `text`, `scroll`, `rotate`, `set_fps`, `set_game_mode`, `open_apk`, `get_screen_info`.
+   - Direct framebuffer `screenshot` (waits automatically for the next frame), `tap`, `touch`, `swipe`, `key`, `press_key`, `home`, `back`, `text`, `scroll`, `rotate`, `set_fps`, `set_game_mode`, `open_apk` (auto-copies host APKs into `<data>/data/app/`), `show_window`, `hide_window`, `toggle_window`, `quit`, `get_screen_info`.
    - Works on **both debuggable and release apps** (same input path as the window/`--serve`).
    - Optional stdio bridge for stdio-only MCP clients: `node tools/mcp-native/bridge.mjs http://127.0.0.1:8088/mcp`.
+   - Macro bot runner: `node tools/mcp-native/macro.mjs --file tools/mcp-native/example.macro` (supports `--loop N` and inline commands).
 2. **ADB MCP wrapper (`tools/mcp-adb/server.mjs`)**
    - Zero-dependency Node.js stdio MCP server that manages multiple Tinydroid instances (`start_instance`, `stop_instance`, `list_instances`) and wraps `adb` (`install`, `uninstall`, `shell`, `am_start`, `pm_list`, `logcat`, `screencap`, `push`, `pull`, `input`, `uiautomator_dump`).
    - On Tinydroid, `adb input` and `uiautomator dump` remain limited to `android:debuggable` apps; use the native MCP server when you need full UI interaction on release apps.

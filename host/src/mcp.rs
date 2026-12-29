@@ -12,6 +12,7 @@ pub const DEFAULT_PORT: u16 = 8088;
 pub struct Mcp {
     l: TcpListener,
     c: Vec<Conn>,
+    pub data: String,
     pub open: Option<String>,
 }
 
@@ -29,12 +30,12 @@ fn quick(s: &TcpStream) {
 }
 
 impl Mcp {
-    pub fn new(port: u16) -> Result<Mcp, String> {
+    pub fn new(port: u16, data: String) -> Result<Mcp, String> {
         let l = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .map_err(|e| format!("mcp: port {port}: {e}"))?;
         let _ = l.set_nonblocking(true);
         sock::alone(raw(&l));
-        Ok(Mcp { l, c: vec![], open: None })
+        Ok(Mcp { l, c: vec![], data, open: None })
     }
 
     pub fn keep(&self) -> String {
@@ -43,11 +44,11 @@ impl Mcp {
         h.to_string()
     }
 
-    pub fn resume(k: &str) -> Option<Mcp> {
+    pub fn resume(k: &str, data: String) -> Option<Mcp> {
         let l: TcpListener = unsafe { back(k.trim())? };
         let _ = l.set_nonblocking(true);
         sock::alone(raw(&l));
-        Some(Mcp { l, c: vec![], open: None })
+        Some(Mcp { l, c: vec![], data, open: None })
     }
 
     pub fn busy(&self) -> bool {
@@ -101,7 +102,7 @@ impl Mcp {
                     }
                 }
             }
-            if let Some(resp) = try_handle_http(&mut c.inp, m, &mut open) {
+            if let Some(resp) = try_handle_http(&mut c.inp, m, &self.data, &mut open) {
                 c.out.extend_from_slice(resp.as_bytes());
                 moved = true;
             }
@@ -145,7 +146,7 @@ fn http_response(status: &str, content_type: &str, body: &str) -> String {
     )
 }
 
-fn try_handle_http(inp: &mut Vec<u8>, m: &mut Machine, open: &mut Option<String>) -> Option<String> {
+fn try_handle_http(inp: &mut Vec<u8>, m: &mut Machine, data_dir: &str, open: &mut Option<String>) -> Option<String> {
     let hdr_end = inp.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&inp[..hdr_end]).into_owned();
     let mut lines = head.lines();
@@ -186,8 +187,12 @@ fn try_handle_http(inp: &mut Vec<u8>, m: &mut Machine, open: &mut Option<String>
 
     if method == "GET" && (path == "/health" || path == "/") {
         let (w, h) = m.size();
+        #[cfg(windows)]
+        let hidden = crate::os::window::is_hidden();
+        #[cfg(not(windows))]
+        let hidden = false;
         let info = format!(
-            "{{\"ok\":true,\"server\":\"tinydroid-native-mcp\",\"version\":\"{}\",\"width\":{w},\"height\":{h},\"package\":\"{}\"}}",
+            "{{\"ok\":true,\"server\":\"tinydroid-native-mcp\",\"version\":\"{}\",\"width\":{w},\"height\":{h},\"hidden\":{hidden},\"package\":\"{}\"}}",
             env!("CARGO_PKG_VERSION"),
             json_escape(&m.vm.ext.fw.pkg)
         );
@@ -195,7 +200,7 @@ fn try_handle_http(inp: &mut Vec<u8>, m: &mut Machine, open: &mut Option<String>
     }
 
     if method == "POST" && (path == "/mcp" || path == "/") {
-        return match handle_jsonrpc(&body, m, open) {
+        return match handle_jsonrpc(&body, m, data_dir, open) {
             Some(resp) => Some(http_response("200 OK", "application/json", &resp)),
             None => Some(http_response("202 Accepted", "application/json", "")),
         };
@@ -204,7 +209,7 @@ fn try_handle_http(inp: &mut Vec<u8>, m: &mut Machine, open: &mut Option<String>
     Some(http_response("404 Not Found", "application/json", "{\"error\":\"not found\"}"))
 }
 
-fn handle_jsonrpc(raw: &str, m: &mut Machine, open: &mut Option<String>) -> Option<String> {
+fn handle_jsonrpc(raw: &str, m: &mut Machine, data_dir: &str, open: &mut Option<String>) -> Option<String> {
     let val = Json::parse(raw).unwrap_or(Json::Null);
     let id = val.get("id").cloned();
     let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
@@ -227,7 +232,7 @@ fn handle_jsonrpc(raw: &str, m: &mut Machine, open: &mut Option<String>) -> Opti
         "tools/call" => {
             let name = params.and_then(|p| p.get("name")).and_then(|v| v.as_str()).unwrap_or("");
             let args = params.and_then(|p| p.get("arguments"));
-            match call_tool(name, args, m, open) {
+            match call_tool(name, args, m, data_dir, open) {
                 Ok(content_json) => format!("{{\"content\":[{content_json}],\"isError\":false}}"),
                 Err(e) => format!(
                     "{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"isError\":true}}",
@@ -256,7 +261,7 @@ fn text_content(s: &str) -> String {
     format!("{{\"type\":\"text\",\"text\":\"{}\"}}", json_escape(s))
 }
 
-fn call_tool(name: &str, args: Option<&Json>, m: &mut Machine, open: &mut Option<String>) -> Result<String, String> {
+fn call_tool(name: &str, args: Option<&Json>, m: &mut Machine, data_dir: &str, open: &mut Option<String>) -> Result<String, String> {
     let f = |k: &str| args.and_then(|a| a.get(k)).and_then(|v| v.as_f64());
     let i = |k: &str| f(k).map(|v| v as i32);
     let s = |k: &str| args.and_then(|a| a.get(k)).and_then(|v| v.as_str());
@@ -269,8 +274,12 @@ fn call_tool(name: &str, args: Option<&Json>, m: &mut Machine, open: &mut Option
             let mem = crate::os::usage();
             let java_kb = m.vm.heap.used_bytes() >> 10;
             let pkg = &m.vm.ext.fw.pkg;
+            #[cfg(windows)]
+            let hidden = crate::os::window::is_hidden();
+            #[cfg(not(windows))]
+            let hidden = false;
             let info = format!(
-                "{{\"width\":{w},\"height\":{h},\"fps\":{fps},\"rss_kb\":{},\"private_dirty_kb\":{},\"java_heap_kb\":{java_kb},\"package\":\"{}\"}}",
+                "{{\"width\":{w},\"height\":{h},\"fps\":{fps},\"hidden\":{hidden},\"rss_kb\":{},\"private_dirty_kb\":{},\"java_heap_kb\":{java_kb},\"package\":\"{}\"}}",
                 mem.0,
                 mem.2,
                 json_escape(pkg)
@@ -278,8 +287,19 @@ fn call_tool(name: &str, args: Option<&Json>, m: &mut Machine, open: &mut Option
             Ok(text_content(&info))
         }
         "screenshot" => {
+            // `m.grab()` is two-phase: first call sets Grab::Wanted and schedules a frame;
+            // pump the machine briefly until Grab::Done returns the pixel buffer.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            let mut px = m.grab();
+            while px.is_none() && std::time::Instant::now() < deadline {
+                let d = m.step(8_000_000);
+                if d > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                px = m.grab();
+            }
+            let px = px.ok_or_else(|| "nothing drawn yet".to_string())?;
             let (sw, sh) = (m.size().0 as usize, m.size().1 as usize);
-            let px = m.grab().ok_or_else(|| "nothing drawn yet".to_string())?;
             if sw == 0 || sh == 0 || px.len() < sw * sh {
                 return Err("screen buffer empty".into());
             }
@@ -372,11 +392,59 @@ fn call_tool(name: &str, args: Option<&Json>, m: &mut Machine, open: &mut Option
         }
         "open_apk" => {
             let path = s("path").ok_or("missing path")?;
-            if !std::path::Path::new(path).exists() {
+            if path.starts_with("/data/") {
+                *open = Some(path.to_string());
+                return Ok(text_content(&format!("opening {path}")));
+            }
+            let src = std::path::Path::new(path);
+            if !src.exists() {
                 return Err(format!("file not found: {path}"));
             }
-            *open = Some(path.to_string());
-            Ok(text_content(&format!("opening {path}")))
+            let fname = src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .ok_or_else(|| "invalid APK filename".to_string())?;
+            let dst_dir = format!("{data_dir}/data/app");
+            std::fs::create_dir_all(&dst_dir).map_err(|e| format!("mkdir {dst_dir}: {e}"))?;
+            let dst = format!("{dst_dir}/{fname}");
+            if src != std::path::Path::new(&dst) {
+                std::fs::copy(src, &dst).map_err(|e| format!("copy APK failed: {e}"))?;
+            }
+            let guest_path = format!("/data/app/{fname}");
+            *open = Some(guest_path.clone());
+            Ok(text_content(&format!("installed and opening {guest_path}")))
+        }
+        "show_window" => {
+            #[cfg(windows)]
+            { crate::os::window::show_window(); Ok(text_content("window shown")) }
+            #[cfg(not(windows))]
+            { Err("show_window is only supported on Windows".into()) }
+        }
+        "hide_window" => {
+            #[cfg(windows)]
+            { crate::os::window::hide_window(); Ok(text_content("window hidden")) }
+            #[cfg(not(windows))]
+            { Err("hide_window is only supported on Windows".into()) }
+        }
+        "toggle_window" => {
+            #[cfg(windows)]
+            {
+                if crate::os::window::is_hidden() {
+                    crate::os::window::show_window();
+                    Ok(text_content("window shown"))
+                } else {
+                    crate::os::window::hide_window();
+                    Ok(text_content("window hidden"))
+                }
+            }
+            #[cfg(not(windows))]
+            { Err("toggle_window is only supported on Windows".into()) }
+        }
+        "quit" => {
+            #[cfg(windows)]
+            { crate::os::window::request_quit(); Ok(text_content("quitting")) }
+            #[cfg(not(windows))]
+            { m.vm.exit_code = Some(0); Ok(text_content("quitting")) }
         }
         _ => Err(format!("unknown tool: {name}")),
     }
@@ -398,7 +466,11 @@ fn tools_list_json() -> String {
 {"name":"rotate","description":"Rotate the device screen (optional orientation string).","inputSchema":{"type":"object","properties":{"orientation":{"type":"string"}}}},
 {"name":"set_fps","description":"Set target frame rate (0=dynamic, 30, 60, 90, 120).","inputSchema":{"type":"object","properties":{"fps":{"type":"integer"}},"required":["fps"]}},
 {"name":"set_game_mode","description":"Set game mode (on|off|auto).","inputSchema":{"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"]}},
-{"name":"open_apk","description":"Install/open an APK file from the host filesystem.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}
+{"name":"open_apk","description":"Install/open an APK file (copies host files into <data>/data/app/ automatically).","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
+{"name":"show_window","description":"Show and bring the Tinydroid window to the foreground (Windows).","inputSchema":{"type":"object","properties":{}}},
+{"name":"hide_window","description":"Hide the Tinydroid window to the system tray (Windows).","inputSchema":{"type":"object","properties":{}}},
+{"name":"toggle_window","description":"Toggle visibility of the Tinydroid window (Windows).","inputSchema":{"type":"object","properties":{}}},
+{"name":"quit","description":"Cleanly close this Tinydroid instance.","inputSchema":{"type":"object","properties":{}}}
 ]}"#.replace('\n', "")
 }
 

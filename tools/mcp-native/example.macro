@@ -1,0 +1,10 @@
+# Example macro for Via Browser on 720x1280 via native MCP (--mcp 8088)
+info
+# Tap top address bar ("Strona domowa")
+tap 300 95
+wait 600
+# Type URL and press Enter
+text https://example.com
+key 66
+wait 2000
+shot macro_shot_{i}.png

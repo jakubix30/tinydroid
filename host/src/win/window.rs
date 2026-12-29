@@ -30,12 +30,14 @@ struct State {
     /// keys that are down, whether somebody writes text, whether the character of the last key is not wanted
     held: Vec<i32>, /* an input method works on something; where its list of words belongs, in points of the device */ half: bool, caret: [i32; 4], typing: bool, mute: bool,
     game: bool, how: u8, /* when the mouse has moved last and where, and whether one sees it */ mouse: (i32, i32), moved: Option<Instant>, gone: bool,
+    tray: bool, hidden: bool, tray_owner: bool, quitting: bool,
 }
 static mut S: State = State {
     wnd: 0, tick: 0, dev: (0, 0), dots: 320, bar: 44, client: (0, 0), at: Rect { l: 0, t: 0, r: 0, b: 0 }, input: Vec::new(), asks: Vec::new(), down: false, hover: -1, press: -1, high: 0,
     whole: false, need: None, came: None, alone: None, parts: carry::Parts::NONE, again: Rect { l: 0, t: 0, r: 0, b: 0 }, when: 0, about: true,
     net: true, fps: 0, shown: false, old: 0, font: 0, leaving: false, modal: false, busy: false, turn: None, helper: 0, first: None, drawn: false, next: 0, place: Rect { l: 0, t: 0, r: 0, b: 0 },
     big: false, wish: false, up: false, back: Rect { l: 0, t: 0, r: 0, b: 0 }, later: None, zoom: 1., wide: false, askew: false, held: Vec::new(), half: false, caret: [0; 4], typing: false, mute: false, game: false, how: 0, mouse: (0, 0), moved: None, gone: false,
+    tray: false, hidden: false, tray_owner: false, quitting: false,
 };
 #[allow(static_mut_refs)]
 fn s() -> &'static mut State { unsafe { &mut S } }
@@ -265,7 +267,7 @@ pub fn handle() -> H { s().wnd }
 pub fn device() -> (i32, i32, i32) { let t = s(); (t.dev.0, t.dev.1, t.dots) }
 pub fn dots(n: i32) { s().dots = n; }
 /// Can the window take a picture? One that nobody sees need not be drawn.
-pub fn ready() -> bool { let t = s(); !t.leaving && (!t.shown || unsafe { IsIconic(t.wnd) } == 0) }
+pub fn ready() -> bool { let t = s(); !t.leaving && (!t.shown || t.hidden || unsafe { IsIconic(t.wnd) } == 0) }
 /// Memory for the next picture. The window keeps what is in it. So a sheet is needed only as long as something moves, or if the window has another size than the device,
 /// or until it is there. Without one parts come through `show`.
 pub fn kept(w: i32, h: i32, moving: bool) -> Option<Sheets> {
@@ -431,6 +433,8 @@ unsafe extern "system" fn message(w: H, m: u32, a: usize, b: isize) -> isize {
     }
     match m {
         one::WELL => return one::version() as isize,
+        TRAY_MSG => { tray_event(b as u32); return 0; }
+        TRAY_QUIT => { t.quitting = true; t.asks.push(Ask::Close); return 0; }
         // from another process of this program
         0x4a => {
             let c = &*(b as *const one::Copied);
@@ -556,7 +560,7 @@ unsafe extern "system" fn message(w: H, m: u32, a: usize, b: isize) -> isize {
             if b & 8 != 0 || b == 0 { let x = if b == 0 { String::new() } else { worded(8) }; if t.half || !x.is_empty() { t.half = !x.is_empty(); t.input.push(In::Half(x)); } }
             return 0;
         }
-        0x10 => { t.asks.push(Ask::Close); return 0; }
+        0x10 => { if t.tray && !t.quitting { hide_window(); return 0; } t.asks.push(Ask::Close); return 0; }
         0x16 => { if a != 0 { t.asks.push(Ask::Close); let e = Instant::now() + Duration::from_secs(3); while Instant::now() < e { step(); } } return 0; }
         0x233 => {
             let (q, f) = (far("shell32.dll", c"DragQueryFileW"), far("shell32.dll", c"DragFinish"));
@@ -672,8 +676,13 @@ fn reveal() {
                 shape(p);
             } else if t.dev.0 > t.dev.1 { GetWindowRect(t.wnd, &mut r); shape(r); }
             if t.wish { fill(true); }
-            ShowWindow(t.wnd, 10);
-            SetForegroundWindow(t.wnd);
+            if t.tray {
+                t.hidden = true;
+                ShowWindow(t.wnd, 0);
+            } else {
+                ShowWindow(t.wnd, 10);
+                SetForegroundWindow(t.wnd);
+            }
             return;
         }
         GetWindowRect(o, &mut r);
@@ -727,10 +736,180 @@ pub fn say(q: &[&str]) { unsafe { ask(q, 0x30); } }
 /// The last message. Its window belongs to nobody, because the one of the device does not answer any more.
 pub fn farewell() { unsafe { ask(&[tr!("Tinydroid stopped because of an error."), crate::details()], 0x5_0030); } }
 /// The end. Libraries are not asked: some of them wait for threads that are gone already.
-pub fn quit() -> ! { super::sound::stop(); end(0) }
+pub fn quit() -> ! { remove_tray(); super::sound::stop(); end(0) }
 /// The same for a run without a window. At the end of a process Windows stops its threads first, and whoever waits for one of them afterwards fails.
-pub fn end(code: u32) -> ! { use std::io::Write; let _ = std::io::stdout().flush(); unsafe { TerminateProcess(GetCurrentProcess(), code); } std::process::exit(code as i32) }
-pub fn shown() -> bool { s().shown }
+pub fn end(code: u32) -> ! { remove_tray(); use std::io::Write; let _ = std::io::stdout().flush(); unsafe { TerminateProcess(GetCurrentProcess(), code); } std::process::exit(code as i32) }
+pub fn shown() -> bool { s().shown && !s().hidden }
+
+// ---- System tray (single shared icon across all --tray instances) ----
+const TRAY_MSG: u32 = 0x8003;
+const TRAY_QUIT: u32 = 0x8004;
+const TRAY_ICON_ID: u32 = 1;
+const NIM_ADD: u32 = 0;
+const NIM_DELETE: u32 = 2;
+const NIF_MESSAGE: u32 = 0x01;
+const NIF_ICON: u32 = 0x02;
+const NIF_TIP: u32 = 0x04;
+
+#[repr(C)]
+struct NotifyIconDataW {
+    cb_size: u32,
+    hwnd: H,
+    uid: u32,
+    uflags: u32,
+    ucallback_message: u32,
+    hicon: H,
+    sz_tip: [u16; 128],
+    dw_state: u32,
+    dw_state_mask: u32,
+    sz_info: [u16; 256],
+    u_version: u32,
+    sz_info_title: [u16; 64],
+    dw_info_flags: u32,
+    guid_item: [u8; 16],
+    h_balloon_icon: H,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetWindowTextW(w: H, b: *mut u16, max: i32) -> i32;
+    fn IsWindowVisible(w: H) -> i32;
+    fn GetCursorPos(p: *mut Point) -> i32;
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(a: isize, own: i32, name: *const u16) -> H;
+}
+
+unsafe fn shell_notify(msg: u32, nid: *const NotifyIconDataW) -> i32 {
+    let f = far("shell32.dll", c"Shell_NotifyIconW");
+    if f == 0 { return 0; }
+    let f: unsafe extern "system" fn(u32, *const NotifyIconDataW) -> i32 = std::mem::transmute(f);
+    f(msg, nid)
+}
+
+unsafe fn make_nid(wnd: H) -> NotifyIconDataW {
+    let mut nid: NotifyIconDataW = std::mem::zeroed();
+    nid.cb_size = std::mem::size_of::<NotifyIconDataW>() as u32;
+    nid.hwnd = wnd;
+    nid.uid = TRAY_ICON_ID;
+    nid.uflags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.ucallback_message = TRAY_MSG;
+    nid.hicon = LoadIconW(GetModuleHandleW(std::ptr::null()), 1);
+    let tip = "Tinydroid (background)";
+    for (dst, c) in nid.sz_tip.iter_mut().zip(tip.encode_utf16()) { *dst = c; }
+    nid
+}
+
+pub fn tray_mode(on: bool) {
+    let t = s();
+    t.tray = on;
+    if !on { return; }
+    t.hidden = true;
+    unsafe {
+        ShowWindow(t.wnd, 0);
+        // Only the first --tray instance owns the single shared system tray icon.
+        let h = CreateMutexW(0, 0, wide("Global\\TinydroidTrayOwner").as_ptr());
+        if h != 0 && GetLastError() != 183 {
+            let nid = make_nid(t.wnd);
+            if shell_notify(NIM_ADD, &nid) != 0 {
+                t.tray_owner = true;
+            }
+        }
+    }
+}
+
+pub fn remove_tray() {
+    let t = s();
+    if !t.tray_owner { return; }
+    t.tray_owner = false;
+    unsafe {
+        let nid = make_nid(t.wnd);
+        shell_notify(NIM_DELETE, &nid);
+    }
+}
+
+pub fn show_window() {
+    let t = s();
+    t.hidden = false;
+    unsafe {
+        ShowWindow(t.wnd, 9);
+        SetForegroundWindow(t.wnd);
+    }
+}
+
+pub fn hide_window() {
+    let t = s();
+    t.hidden = true;
+    unsafe { ShowWindow(t.wnd, 0); }
+}
+
+pub fn is_hidden() -> bool { s().hidden }
+
+pub fn request_quit() {
+    let t = s();
+    t.quitting = true;
+    t.asks.push(Ask::Close);
+}
+
+unsafe fn all_windows() -> Vec<(H, String, bool)> {
+    let mut out = vec![];
+    let mut w = 0;
+    let cls = wide(CLASS);
+    loop {
+        w = FindWindowExW(0, w, cls.as_ptr(), std::ptr::null());
+        if w == 0 { break; }
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(w, buf.as_mut_ptr(), 256) as usize;
+        let title = if n > 0 { String::from_utf16_lossy(&buf[..n]) } else { "Tinydroid".into() };
+        let vis = IsWindowVisible(w) != 0;
+        out.push((w, title, vis));
+    }
+    out
+}
+
+unsafe fn tray_event(ev: u32) {
+    // 0x202 = WM_LBUTTONUP, 0x203 = WM_LBUTTONDBLCLK, 0x205 = WM_RBUTTONUP
+    if ev == 0x202 || ev == 0x203 {
+        if is_hidden() { show_window(); } else { hide_window(); }
+        return;
+    }
+    if ev != 0x205 { return; }
+    let t = s();
+    let wins = all_windows();
+    let m = CreatePopupMenu();
+    for (i, (_, title, vis)) in wins.iter().enumerate() {
+        let label = format!("{} {} ({})", if *vis { "Hide" } else { "Show" }, title, i + 1);
+        AppendMenuW(m, 0, i + 1, wide(&label).as_ptr());
+    }
+    if !wins.is_empty() { AppendMenuW(m, 0x800, 0, std::ptr::null()); }
+    AppendMenuW(m, 0, 1001, wide("Show All").as_ptr());
+    AppendMenuW(m, 0, 1002, wide("Hide All").as_ptr());
+    AppendMenuW(m, 0x800, 0, std::ptr::null());
+    AppendMenuW(m, 0, 1003, wide("Quit All").as_ptr());
+    let mut p = Point { x: 0, y: 0 };
+    GetCursorPos(&mut p);
+    SetForegroundWindow(t.wnd);
+    let choice = TrackPopupMenu(m, 0x128, p.x, p.y, 0, t.wnd, 0);
+    DestroyMenu(m);
+    match choice {
+        1001 => { for (w, _, _) in &wins { ShowWindow(*w, 9); SetForegroundWindow(*w); } t.hidden = false; }
+        1002 => { for (w, _, _) in &wins { ShowWindow(*w, 0); } t.hidden = true; }
+        1003 => { for (w, _, _) in &wins { PostMessageW(*w, TRAY_QUIT, 0, 0); } }
+        i if i >= 1 && (i as usize) <= wins.len() => {
+            let (w, _, vis) = wins[(i - 1) as usize];
+            if vis {
+                ShowWindow(w, 0);
+                if w == t.wnd { t.hidden = true; }
+            } else {
+                ShowWindow(w, 9);
+                SetForegroundWindow(w);
+                if w == t.wnd { t.hidden = false; }
+            }
+        }
+        _ => {}
+    }
+}
 /// Has the next process been asked to take the window?
 pub fn leaving() -> bool { s().leaving }
 /// Is there no process before this one that would go on if this one ends?

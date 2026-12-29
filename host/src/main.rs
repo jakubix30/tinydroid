@@ -202,6 +202,7 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --adb [PORT]     let adb of this computer connect to port 5555 or another one; --no-adb: do not
   --mcp [PORT]     start native MCP HTTP/JSON-RPC server on localhost (default port 8088)
   --single         allow only one device per computer (original Tinydroid behavior)
+  --tray           run in the background with a shared Windows system tray icon
   --budget MB      give file pages back and pack unused memory above this (default 50)
   --no-pack        never pack memory
   --no-jit         never translate native code of apps, only interpret it (as TINYDROID_JIT=0 does)
@@ -217,7 +218,7 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --script \"...\"  headless: wait ms; tap x y; swipe x y x y ms; key n; text s; rotate 0|1; shot f.png; mem.
                    What touches or reads an app (tap, swipe, key, text ...) works for apps under development (android:debuggable)
   --log 2..7       least important message to print";
-struct Opt { link: Option<String>, speaks: Option<String>, console: bool, single: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<u32>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, mcp: Option<u16>, mfds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
+struct Opt { link: Option<String>, speaks: Option<String>, console: bool, single: bool, tray: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<u32>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, mcp: Option<u16>, mfds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
 /// The kinds of --trace, by name
 fn traces(v: &str) -> u32 { v.split(',').map(|t| match t { "class" => T_CLASS, "call" => T_CALL, "exc" => T_EXC, "native" => T_NATIVE, "gc" => T_GC, "thread" => T_THREAD, "jni" => T_JNI, "svc" => T_SVC, "step" => T_STEP, "slow" => T_SLOW, _ => 0 }).fold(0, |x, y| x | y) }
 fn main() {
@@ -229,7 +230,7 @@ fn main() {
     if std::env::var("TINYDROID_HEAP").is_ok() { prof::begin(); }
     #[cfg(feature = "trace")]
     if std::env::var_os("TINYDROID_USED").is_some() { tinydroid_core::dex::used::ON.store(true, std::sync::atomic::Ordering::Relaxed); }
-    let mut o = Opt { link: None, speaks: None, console: false, single: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, mcp: None, mfds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
+    let mut o = Opt { link: None, speaks: None, console: false, single: false, tray: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, mcp: None, mfds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let mut raw: Vec<String> = vec![];
@@ -252,6 +253,7 @@ fn main() {
             "--mcp" => match v.parse() { Ok(p) => o.mcp = Some(p), Err(_) => { o.mcp = Some(mcp::DEFAULT_PORT); i -= 1; } },
             "--mcp-fds" => o.mfds = Some(v),
             "--single" => { o.single = true; i -= 1; }
+            "--tray" => { o.tray = true; i -= 1; }
             #[cfg(windows)]
             "--from" => o.from = v.parse().unwrap_or(0),
             #[cfg(windows)]
@@ -487,7 +489,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     // adb: connections go through the change to another app
     let kept = o.afds.as_deref().and_then(|k| adb::Adb::resume(k, &mut m));
     let mut adb: Option<adb::Adb> = kept.or_else(|| { let p = o.adb?; match adb::Adb::new(p, &mut m) { Ok(a) => { if o.age == 0. { adb::Adb::hello(p); } Some(a) } Err(e) => { eprintln!("{e}"); None } } });
-    let mut mcp_srv: Option<mcp::Mcp> = o.mfds.as_deref().and_then(mcp::Mcp::resume).or_else(|| { let p = o.mcp?; match mcp::Mcp::new(p) { Ok(s) => { eprintln!("mcp: listening on http://127.0.0.1:{p}/mcp"); Some(s) } Err(e) => { eprintln!("{e}"); None } } });
+    let mut mcp_srv: Option<mcp::Mcp> = o.mfds.as_deref().and_then(|k| mcp::Mcp::resume(k, o.data.clone())).or_else(|| { let p = o.mcp?; match mcp::Mcp::new(p, o.data.clone()) { Ok(s) => { eprintln!("mcp: listening on http://127.0.0.1:{p}/mcp"); Some(s) } Err(e) => { eprintln!("{e}"); None } } });
     m.open(&guest)?;
     let cmds: Vec<String> = o.script.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).flat_map(roam::parts).collect();
     let at = std::cell::Cell::new(0usize);
@@ -900,6 +902,7 @@ fn window_first(o: &mut Opt) -> Result<(), String> {
     if let Some((x, y, z)) = sharp(o, &d) { o.cfg.w = x; o.cfg.h = y; o.cfg.dpi = z; }
     w::open(o.cfg.w, o.cfg.h, o.cfg.net);
     w::dots(o.cfg.dpi);
+    if o.tray { w::tray_mode(true); }
     Ok(())
 }
 /// Where the rest of it can be read. (Without the heap: `farewell`)

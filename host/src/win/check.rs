@@ -258,7 +258,7 @@ fn talk(mut s: TcpStream) -> std::io::Result<()> {
         let path = h.split(' ').nth(1).unwrap_or("");
         // as when somebody pulls the plug: nothing is waited for (SO_LINGER, on, 0 seconds)
         if path == "/cut" { let now = 1i32; unsafe { setsockopt(s.as_raw_socket() as usize, 0xffff, 0x80, &now, 4); } return Ok(()); }
-        let a: Vec<u8> = if h.starts_with("POST") { body } else { match path { "/hello" => b"hello from server".to_vec(), "/ca.pem" => CA.into(), "/missing" | "/end" => vec![], _ => vec![0; 2 << 20] } };
+        let a: Vec<u8> = if h.starts_with("POST") { body } else { match path { "/hello" => b"hail from server".to_vec(), "/ca.pem" => CA.into(), "/missing" | "/end" => vec![], _ => vec![0; 2 << 20] } };
         s.write_all(format!("HTTP/1.1 {}\r\nContent-Length: {}\r\n\r\n", if path == "/missing" { "404 Not Found" } else { "200 OK" }, a.len()).as_bytes())?;
         s.write_all(&a)?;
         if h.contains(" HTTP/1.0") { return Ok(()); }
