@@ -12,8 +12,37 @@ pub const DEFAULT_PORT: u16 = 8088;
 pub struct Mcp {
     l: TcpListener,
     c: Vec<Conn>,
+    pub port: u16,
     pub data: String,
     pub open: Option<String>,
+}
+
+static SYNC_PORTS: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+pub fn sync_input(tool: &str, args_json: &str) {
+    let ports: Vec<u16> = SYNC_PORTS.lock().map(|v| v.clone()).unwrap_or_default();
+    if ports.is_empty() {
+        return;
+    }
+    let body = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"{tool}\",\"arguments\":{args_json},\"_synced\":true}}}}"
+    );
+    std::thread::spawn(move || {
+        for p in ports {
+            if let Ok(mut s) = TcpStream::connect_timeout(
+                &std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, p)),
+                std::time::Duration::from_millis(80),
+            ) {
+                use std::io::Write as _;
+                let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(120)));
+                let req = format!(
+                    "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(req.as_bytes());
+            }
+        }
+    });
 }
 
 struct Conn {
@@ -35,20 +64,31 @@ impl Mcp {
             .map_err(|e| format!("mcp: port {port}: {e}"))?;
         let _ = l.set_nonblocking(true);
         sock::alone(raw(&l));
-        Ok(Mcp { l, c: vec![], data, open: None })
+        Ok(Mcp { l, c: vec![], port, data, open: None })
+    }
+
+    pub fn new_auto(data: String) -> Option<(Mcp, u16)> {
+        for p in 18100u16..=18130 {
+            if let Ok(s) = Self::new(p, data.clone()) {
+                return Some((s, p));
+            }
+        }
+        None
     }
 
     pub fn keep(&self) -> String {
         let h = raw(&self.l);
         crate::os::inherit(h);
-        h.to_string()
+        format!("{}:{}", h, self.port)
     }
 
     pub fn resume(k: &str, data: String) -> Option<Mcp> {
-        let l: TcpListener = unsafe { back(k.trim())? };
+        let (h_str, p_str) = k.trim().split_once(':').unwrap_or((k.trim(), "0"));
+        let port = p_str.parse().unwrap_or(0);
+        let l: TcpListener = unsafe { back(h_str)? };
         let _ = l.set_nonblocking(true);
         sock::alone(raw(&l));
-        Some(Mcp { l, c: vec![], data, open: None })
+        Some(Mcp { l, c: vec![], port, data, open: None })
     }
 
     pub fn busy(&self) -> bool {
@@ -270,7 +310,8 @@ fn handle_jsonrpc(raw: &str, m: &mut Machine, data_dir: &str, open: &mut Option<
         "tools/call" => {
             let name = params.and_then(|p| p.get("name")).and_then(|v| v.as_str()).unwrap_or("");
             let args = params.and_then(|p| p.get("arguments"));
-            match call_tool(name, args, m, data_dir, open) {
+            let synced = params.and_then(|p| p.get("_synced")).and_then(|v| v.as_bool()).unwrap_or(false);
+            match call_tool(name, args, m, data_dir, open, synced) {
                 Ok(content_json) => format!("{{\"content\":[{content_json}],\"isError\":false}}"),
                 Err(e) => format!(
                     "{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"isError\":true}}",
@@ -299,7 +340,7 @@ fn text_content(s: &str) -> String {
     format!("{{\"type\":\"text\",\"text\":\"{}\"}}", json_escape(s))
 }
 
-fn call_tool(name: &str, args: Option<&Json>, m: &mut Machine, data_dir: &str, open: &mut Option<String>) -> Result<String, String> {
+fn call_tool(name: &str, args: Option<&Json>, m: &mut Machine, data_dir: &str, open: &mut Option<String>, synced: bool) -> Result<String, String> {
     let f = |k: &str| args.and_then(|a| a.get(k)).and_then(|v| v.as_f64());
     let i = |k: &str| f(k).map(|v| v as i32);
     let s = |k: &str| args.and_then(|a| a.get(k)).and_then(|v| v.as_str());
@@ -352,6 +393,7 @@ fn call_tool(name: &str, args: Option<&Json>, m: &mut Machine, data_dir: &str, o
             let y = f("y").ok_or("missing y")? as f32;
             m.touch(0, x, y);
             m.touch(1, x, y);
+            if !synced { sync_input("tap", &format!("{{\"x\":{x},\"y\":{y}}}")); }
             Ok(text_content(&format!("tapped ({x}, {y})")))
         }
         "touch" => {
@@ -359,7 +401,41 @@ fn call_tool(name: &str, args: Option<&Json>, m: &mut Machine, data_dir: &str, o
             let x = f("x").ok_or("missing x")? as f32;
             let y = f("y").ok_or("missing y")? as f32;
             m.touch(action, x, y);
+            if !synced { sync_input("touch", &format!("{{\"action\":{action},\"x\":{x},\"y\":{y}}}")); }
             Ok(text_content(&format!("touch action={action} at ({x}, {y})")))
+        }
+        "get_pixel" => {
+            let x = i("x").ok_or("missing x")?.max(0) as usize;
+            let y = i("y").ok_or("missing y")?.max(0) as usize;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+            let mut px = m.grab();
+            while px.is_none() && std::time::Instant::now() < deadline {
+                let d = m.step(8_000_000);
+                if d > 0 { std::thread::sleep(std::time::Duration::from_millis(6)); }
+                px = m.grab();
+            }
+            let px = px.ok_or_else(|| "nothing drawn yet".to_string())?;
+            let (sw, sh) = (m.size().0 as usize, m.size().1 as usize);
+            if x >= sw || y >= sh || px.len() < sw * sh {
+                return Err(format!("pixel ({x},{y}) out of bounds ({sw}x{sh})"));
+            }
+            let c = px[y * sw + x];
+            let (r, g, b) = (c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff);
+            Ok(text_content(&format!("#{:02X}{:02X}{:02X}", r, g, b)))
+        }
+        "set_sync_targets" => {
+            let mut list = vec![];
+            if let Some(Json::Arr(arr)) = args.and_then(|a| a.get("ports")) {
+                for v in arr {
+                    if let Some(n) = v.as_f64() {
+                        let p = n as u16;
+                        if p > 0 { list.push(p); }
+                    }
+                }
+            }
+            let count = list.len();
+            if let Ok(mut g) = SYNC_PORTS.lock() { *g = list; }
+            Ok(text_content(&format!("sync targets updated ({count})")))
         }
         "swipe" => {
             let x1 = f("x1").ok_or("missing x1")? as f32;
@@ -508,7 +584,9 @@ fn tools_list_json() -> String {
 {"name":"show_window","description":"Show and bring the Tinydroid window to the foreground (Windows).","inputSchema":{"type":"object","properties":{}}},
 {"name":"hide_window","description":"Hide the Tinydroid window to the system tray (Windows).","inputSchema":{"type":"object","properties":{}}},
 {"name":"toggle_window","description":"Toggle visibility of the Tinydroid window (Windows).","inputSchema":{"type":"object","properties":{}}},
-{"name":"quit","description":"Cleanly close this Tinydroid instance.","inputSchema":{"type":"object","properties":{}}}
+{"name":"quit","description":"Cleanly close this Tinydroid instance.","inputSchema":{"type":"object","properties":{}}},
+{"name":"get_pixel","description":"Return hex color (#RRGGBB) at screen coordinate (x, y).","inputSchema":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"]}},
+{"name":"set_sync_targets","description":"Configure follower MCP ports to mirror input events to (Synchronizer).","inputSchema":{"type":"object","properties":{"ports":{"type":"array","items":{"type":"integer"}}},"required":["ports"]}}
 ]}"#.replace('\n', "")
 }
 

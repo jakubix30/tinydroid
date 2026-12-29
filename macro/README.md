@@ -29,6 +29,14 @@ tinydroid-macro.exe --url http://127.0.0.1:18100/mcp --file settings.macro --loo
 | `fps <n>` | Set FPS limit |
 | `game <on\|off\|auto>` | Set game mode |
 | `wait <ms>` | Sleep for `ms` milliseconds |
+| `wait_rand <minMs> <maxMs>` | Random sleep between `minMs` and `maxMs` |
+| `tap_rand <x> <y> <radiusPx> [holdMs]` | Tap with random pixel jitter |
+| `wait_color <x> <y> <#RRGGBB> [timeoutMs] [tol]` | Wait until pixel `(x,y)` matches hex color |
+| `if_color <x> <y> <#RRGGBB> <cmd>` | Run `<cmd>` only if pixel `(x,y)` matches hex color |
+| `find_text <text>` | Multi-pass Windows OCR (raw → contrast/invert → 2× upscale) |
+| `wait_text <text> [timeoutMs]` | Wait until `<text>` appears on screen |
+| `tap_text <text> [holdMs]` | Find `<text>` via OCR and tap its center |
+| `if_text <text> <cmd>` | Run `<cmd>` only if `<text>` is visible |
 | `shot [file.png]` | Save PNG screenshot (`{i}` is replaced with loop number) |
 
 Lines starting with `#` and empty lines are ignored.

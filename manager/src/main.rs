@@ -16,9 +16,12 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use storage::CloneMode;
+
+static ECO_MODE: AtomicBool = AtomicBool::new(true);
 
 const DEFAULT_PORT: u16 = 18080;
 const MCP_START: u16 = 18100;
@@ -211,8 +214,12 @@ fn http_req(port: u16, method: &str, path: &str, body: &str, connect_ms: u64, io
 }
 
 fn mcp_call(port: u16, tool: &str, io_ms: u64) -> Option<String> {
+    mcp_call_args(port, tool, "{}", io_ms)
+}
+
+fn mcp_call_args(port: u16, tool: &str, args_json: &str, io_ms: u64) -> Option<String> {
     let payload = format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"{tool}\",\"arguments\":{{}}}}}}"
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"{tool}\",\"arguments\":{args_json}}}}}"
     );
     http_req(port, "POST", "/mcp", &payload, 200, io_ms)
 }
@@ -711,15 +718,71 @@ fn handle_http(mut s: TcpStream, state: Arc<Mutex<State>>) {
         return;
     }
 
+    if method == "POST" && path == "/api/sync" {
+        let master = json_str_field(body, "master").unwrap_or_default();
+        let mut followers: Vec<u16> = vec![];
+        if let Some(arr_start) = body.find("\"followers\"") {
+            if let Some(b1) = body[arr_start..].find('[') {
+                if let Some(b2) = body[arr_start + b1..].find(']') {
+                    let inner = &body[arr_start + b1 + 1..arr_start + b1 + b2];
+                    let st = state.lock().unwrap();
+                    for tok in inner.split(',') {
+                        let fid = tok.trim().trim_matches('"');
+                        if let Some(fi) = st.instances.get(fid) {
+                            if fid != master {
+                                followers.push(fi.mcp_port);
+                            }
+                        } else if let Ok(p) = fid.parse::<u16>() {
+                            followers.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        let ports_json = format!(
+            "{{\"ports\":[{}]}}",
+            followers.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",")
+        );
+        let master_port = state.lock().unwrap().instances.get(&master).map(|i| i.mcp_port);
+        if let Some(mp) = master_port {
+            let _ = mcp_call_args(mp, "set_sync_targets", &ports_json, 800);
+            send_http(s, "200 OK", "application/json", br#"{"ok":true}"#);
+        } else {
+            send_http(s, "404 Not Found", "application/json", br#"{"error":"master not found"}"#);
+        }
+        return;
+    }
+
+    if method == "POST" && path == "/api/eco" {
+        if let Some(on) = json_bool_field(body, "enabled") {
+            ECO_MODE.store(on, Ordering::Relaxed);
+        } else {
+            let cur = ECO_MODE.load(Ordering::Relaxed);
+            ECO_MODE.store(!cur, Ordering::Relaxed);
+        }
+        let on = ECO_MODE.load(Ordering::Relaxed);
+        send_http(s, "200 OK", "application/json", format!("{{\"enabled\":{on}}}").as_bytes());
+        return;
+    }
+
     if method == "POST" && path == "/api/instances/bulk" {
         let act = json_str_field(body, "action").unwrap_or_default();
         if act == "stop_all" {
             stop_all_instances(&state);
+        } else if act == "install_apk" {
+            if let Some(apk) = json_str_field(body, "apk").filter(|x| !x.trim().is_empty()) {
+                let ports: Vec<u16> = state.lock().unwrap().instances.values().map(|i| i.mcp_port).collect();
+                let args = format!("{{\"path\":\"{}\"}}", json_escape(&apk));
+                for p in ports {
+                    let _ = mcp_call_args(p, "open_apk", &args, 1500);
+                }
+            }
         } else if act == "show_all" || act == "hide_all" {
             let tool = if act == "show_all" { "show_window" } else { "hide_window" };
+            let hide = act == "hide_all";
+            let eco = ECO_MODE.load(Ordering::Relaxed);
             let ports: Vec<u16> = {
                 let mut st = state.lock().unwrap();
-                let hide = act == "hide_all";
                 for i in st.instances.values_mut() {
                     i.info.hidden = hide;
                 }
@@ -727,6 +790,9 @@ fn handle_http(mut s: TcpStream, state: Arc<Mutex<State>>) {
             };
             for p in ports {
                 let _ = mcp_call(p, tool, 500);
+                if eco {
+                    let _ = mcp_call_args(p, "set_fps", if hide { "{\"fps\":5}" } else { "{\"fps\":60}" }, 400);
+                }
             }
         }
         send_http(s, "200 OK", "application/json", br#"{"ok":true}"#);
@@ -920,21 +986,29 @@ fn handle_http(mut s: TcpStream, state: Arc<Mutex<State>>) {
             if method == "POST" && matches!(action, "show" | "hide" | "toggle") {
                 let tool = format!("{action}_window");
                 let _ = mcp_call(port, &tool, 800);
-                let mut st = state.lock().unwrap();
-                if let Some(inst) = st.instances.get_mut(id) {
-                    let new_hidden = match action {
+                let eco = ECO_MODE.load(Ordering::Relaxed);
+                let new_hidden = {
+                    let mut st = state.lock().unwrap();
+                    let Some(inst) = st.instances.get_mut(id) else {
+                        send_http(s, "404 Not Found", "application/json", br#"{"error":"unknown instance"}"#);
+                        return;
+                    };
+                    let nh = match action {
                         "show" => false,
                         "hide" => true,
                         _ => !inst.info.hidden,
                     };
-                    inst.info.hidden = new_hidden;
+                    inst.info.hidden = nh;
                     inst.info.raw_json = inst
                         .info
                         .raw_json
-                        .replace("\"hidden\":true", if new_hidden { "\"hidden\":true" } else { "\"hidden\":false" })
-                        .replace("\"hidden\":false", if new_hidden { "\"hidden\":true" } else { "\"hidden\":false" });
+                        .replace("\"hidden\":true", if nh { "\"hidden\":true" } else { "\"hidden\":false" })
+                        .replace("\"hidden\":false", if nh { "\"hidden\":true" } else { "\"hidden\":false" });
+                    nh
+                };
+                if eco {
+                    let _ = mcp_call_args(port, "set_fps", if new_hidden { "{\"fps\":5}" } else { "{\"fps\":60}" }, 400);
                 }
-                drop(st);
                 send_http(s, "200 OK", "application/json", br#"{"ok":true}"#);
                 return;
             }

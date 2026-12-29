@@ -3,6 +3,8 @@
 //! - GUI mode (default on Windows): DPI-scaled dark UI to pick detected MCP instances,
 //!   select a `.macro` file, set loop count, run, and view live logs.
 //! - CLI mode: `tinydroid-macro.exe --url http://127.0.0.1:18100/mcp --file settings.macro [--loop N]`
+mod ocr;
+
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -216,118 +218,251 @@ fn scan_macros() -> Vec<PathBuf> {
     out
 }
 
-fn run_macro_on_port<F: FnMut(String)>(port: u16, file: &Path, loops: u32, mut log: F) -> Result<(), String> {
-    let raw = std::fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
-    let cmds: Vec<&str> = raw
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .collect();
-    if cmds.is_empty() {
-        return Err("macro file is empty".into());
-    }
-    for i in 0..loops {
-        if loops > 1 {
-            log(format!("[:{port}] --- loop {}/{} ---", i + 1, loops));
+fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
+    let h = s.trim().trim_start_matches('#');
+    if h.len() != 6 { return None; }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+fn color_match(a: (u8, u8, u8), b: (u8, u8, u8), tol: i32) -> bool {
+    (a.0 as i32 - b.0 as i32).abs() <= tol
+        && (a.1 as i32 - b.1 as i32).abs() <= tol
+        && (a.2 as i32 - b.2 as i32).abs() <= tol
+}
+
+fn pseudo_rand(seed: &mut u64) -> u64 {
+    let mut x = *seed;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *seed = x;
+    x
+}
+
+fn grab_temp_png(port: u16) -> Result<PathBuf, String> {
+    let r = mcp_call(port, "screenshot", "{}", 4000)?;
+    let b64 = json_str_field(&r, "data").ok_or_else(|| "screenshot returned no image data".to_string())?;
+    let png = b64_decode(&b64).ok_or_else(|| "screenshot base64 decode failed".to_string())?;
+    let path = std::env::temp_dir().join(format!("td_macro_ocr_{port}.png"));
+    std::fs::write(&path, &png).map_err(|e| format!("write temp png: {e}"))?;
+    Ok(path)
+}
+
+fn run_single_cmd<F: FnMut(String)>(port: u16, line: &str, loop_i: u32, rng: &mut u64, log: &mut F) -> Result<(), String> {
+    let (cmd, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    let rest = rest.trim();
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    match cmd.to_ascii_lowercase().as_str() {
+        "wait" => {
+            let ms = parts.first().and_then(|v| v.parse::<u64>().ok()).unwrap_or(500);
+            std::thread::sleep(Duration::from_millis(ms));
         }
-        for line in &cmds {
-            let (cmd, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-            let rest = rest.trim();
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            match cmd.to_ascii_lowercase().as_str() {
-                "wait" => {
-                    let ms = parts.first().and_then(|v| v.parse::<u64>().ok()).unwrap_or(500);
-                    std::thread::sleep(Duration::from_millis(ms));
-                }
-                "info" => {
-                    let r = mcp_call(port, "get_screen_info", "{}", 2000)?;
-                    let txt = json_str_field(&r, "text").unwrap_or(r);
-                    log(format!("[:{port}] {txt}"));
-                }
-                "tap" => {
-                    let x: f32 = parts.first().and_then(|v| v.parse().ok()).ok_or("tap: missing x")?;
-                    let y: f32 = parts.get(1).and_then(|v| v.parse().ok()).ok_or("tap: missing y")?;
-                    let hold: u64 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(80);
-                    mcp_call(port, "touch", &format!("{{\"action\":0,\"x\":{x},\"y\":{y}}}"), 1500)?;
-                    std::thread::sleep(Duration::from_millis(hold));
-                    mcp_call(port, "touch", &format!("{{\"action\":1,\"x\":{x},\"y\":{y}}}"), 1500)?;
-                    log(format!("[:{port}] tap ({x}, {y})"));
-                }
-                "swipe" => {
-                    let x1: f32 = parts.first().and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                    let y1: f32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                    let x2: f32 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                    let y2: f32 = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                    let steps: i32 = parts.get(4).and_then(|v| v.parse().ok()).unwrap_or(12);
-                    mcp_call(
-                        port,
-                        "swipe",
-                        &format!("{{\"x1\":{x1},\"y1\":{y1},\"x2\":{x2},\"y2\":{y2},\"steps\":{steps}}}"),
-                        2500,
-                    )?;
-                    log(format!("[:{port}] swipe ({x1},{y1})->({x2},{y2})"));
-                }
-                "text" => {
-                    let unquoted = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(rest);
-                    mcp_call(port, "text", &format!("{{\"text\":\"{}\"}}", json_escape(unquoted)), 1500)?;
-                    log(format!("[:{port}] text \"{unquoted}\""));
-                }
-                "key" => {
-                    let code: i32 = parts.first().and_then(|v| v.parse().ok()).ok_or("key: missing code")?;
-                    mcp_call(port, "press_key", &format!("{{\"code\":{code}}}"), 1500)?;
-                    log(format!("[:{port}] key {code}"));
-                }
-                "home" => {
-                    mcp_call(port, "home", "{}", 1500)?;
-                    log(format!("[:{port}] home"));
-                }
-                "back" => {
-                    mcp_call(port, "back", "{}", 1500)?;
-                    log(format!("[:{port}] back"));
-                }
-                "scroll" => {
-                    let x: f32 = parts.first().and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                    let y: f32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                    let dx: f32 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                    let dy: f32 = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                    mcp_call(port, "scroll", &format!("{{\"x\":{x},\"y\":{y},\"dx\":{dx},\"dy\":{dy}}}"), 1500)?;
-                    log(format!("[:{port}] scroll dx={dx} dy={dy}"));
-                }
-                "rotate" => {
-                    let to = parts.first().copied().unwrap_or("");
-                    mcp_call(port, "rotate", &format!("{{\"orientation\":\"{}\"}}", json_escape(to)), 1500)?;
-                    log(format!("[:{port}] rotate"));
-                }
-                "fps" => {
-                    let fps: i32 = parts.first().and_then(|v| v.parse().ok()).unwrap_or(60);
-                    mcp_call(port, "set_fps", &format!("{{\"fps\":{fps}}}"), 1500)?;
-                    log(format!("[:{port}] fps {fps}"));
-                }
-                "game" => {
-                    let mode = parts.first().copied().unwrap_or("auto");
-                    mcp_call(port, "set_game_mode", &format!("{{\"mode\":\"{}\"}}", json_escape(mode)), 1500)?;
-                    log(format!("[:{port}] game {mode}"));
-                }
-                "shot" => {
-                    let name = parts
-                        .first()
-                        .copied()
-                        .unwrap_or("shot_{i}.png")
-                        .replace("{i}", &(i + 1).to_string());
-                    let r = mcp_call(port, "screenshot", "{}", 4000)?;
-                    if let Some(b64) = json_str_field(&r, "data") {
-                        if let Some(png) = b64_decode(&b64) {
-                            std::fs::write(&name, &png).map_err(|e| format!("write {name}: {e}"))?;
-                            log(format!("[:{port}] shot -> {name} ({} bytes)", png.len()));
-                        } else {
-                            log(format!("[:{port}] shot decode failed"));
+        "wait_rand" => {
+            let lo = parts.first().and_then(|v| v.parse::<u64>().ok()).unwrap_or(300);
+            let hi = parts.get(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(lo.max(800)).max(lo);
+            let ms = lo + (pseudo_rand(rng) % (hi - lo + 1));
+            std::thread::sleep(Duration::from_millis(ms));
+            log(format!("[:{port}] wait_rand {ms}ms"));
+        }
+        "info" => {
+            let r = mcp_call(port, "get_screen_info", "{}", 2000)?;
+            let txt = json_str_field(&r, "text").unwrap_or(r);
+            log(format!("[:{port}] {txt}"));
+        }
+        "tap" => {
+            let x: f32 = parts.first().and_then(|v| v.parse().ok()).ok_or("tap: missing x")?;
+            let y: f32 = parts.get(1).and_then(|v| v.parse().ok()).ok_or("tap: missing y")?;
+            let hold: u64 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(80);
+            mcp_call(port, "touch", &format!("{{\"action\":0,\"x\":{x},\"y\":{y}}}"), 1500)?;
+            std::thread::sleep(Duration::from_millis(hold));
+            mcp_call(port, "touch", &format!("{{\"action\":1,\"x\":{x},\"y\":{y}}}"), 1500)?;
+            log(format!("[:{port}] tap ({x}, {y})"));
+        }
+        "tap_rand" => {
+            let x: f32 = parts.first().and_then(|v| v.parse().ok()).ok_or("tap_rand: missing x")?;
+            let y: f32 = parts.get(1).and_then(|v| v.parse().ok()).ok_or("tap_rand: missing y")?;
+            let rad: i64 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(8).max(1);
+            let hold: u64 = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(80);
+            let dx = (pseudo_rand(rng) % ((rad * 2 + 1) as u64)) as i64 - rad;
+            let dy = (pseudo_rand(rng) % ((rad * 2 + 1) as u64)) as i64 - rad;
+            let (tx, ty) = ((x + dx as f32).max(0.0), (y + dy as f32).max(0.0));
+            mcp_call(port, "touch", &format!("{{\"action\":0,\"x\":{tx},\"y\":{ty}}}"), 1500)?;
+            std::thread::sleep(Duration::from_millis(hold));
+            mcp_call(port, "touch", &format!("{{\"action\":1,\"x\":{tx},\"y\":{ty}}}"), 1500)?;
+            log(format!("[:{port}] tap_rand ({tx:.0}, {ty:.0})"));
+        }
+        "wait_color" => {
+            let x: i32 = parts.first().and_then(|v| v.parse().ok()).ok_or("wait_color: missing x")?;
+            let y: i32 = parts.get(1).and_then(|v| v.parse().ok()).ok_or("wait_color: missing y")?;
+            let want = parts.get(2).and_then(|v| parse_hex_color(v)).ok_or("wait_color: expected #RRGGBB")?;
+            let timeout = parts.get(3).and_then(|v| v.parse::<u64>().ok()).unwrap_or(5000);
+            let tol = parts.get(4).and_then(|v| v.parse::<i32>().ok()).unwrap_or(20);
+            let deadline = std::time::Instant::now() + Duration::from_millis(timeout);
+            loop {
+                if let Ok(r) = mcp_call(port, "get_pixel", &format!("{{\"x\":{x},\"y\":{y}}}"), 1500) {
+                    if let Some(got_s) = json_str_field(&r, "text") {
+                        if let Some(got) = parse_hex_color(&got_s) {
+                            if color_match(got, want, tol) {
+                                log(format!("[:{port}] wait_color matched {got_s} at ({x},{y})"));
+                                return Ok(());
+                            }
                         }
-                    } else {
-                        log(format!("[:{port}] shot failed (no image data)"));
                     }
                 }
-                other => return Err(format!("unknown command: {other}")),
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("wait_color timed out after {timeout}ms at ({x},{y})"));
+                }
+                std::thread::sleep(Duration::from_millis(200));
             }
+        }
+        "if_color" => {
+            let x: i32 = parts.first().and_then(|v| v.parse().ok()).ok_or("if_color: missing x")?;
+            let y: i32 = parts.get(1).and_then(|v| v.parse().ok()).ok_or("if_color: missing y")?;
+            let want = parts.get(2).and_then(|v| parse_hex_color(v)).ok_or("if_color: expected #RRGGBB")?;
+            let sub_cmd = parts[3..].join(" ");
+            if let Ok(r) = mcp_call(port, "get_pixel", &format!("{{\"x\":{x},\"y\":{y}}}"), 1500) {
+                if let Some(got) = json_str_field(&r, "text").and_then(|s| parse_hex_color(&s)) {
+                    if color_match(got, want, 20) && !sub_cmd.is_empty() {
+                        run_single_cmd(port, &sub_cmd, loop_i, rng, log)?;
+                    }
+                }
+            }
+        }
+        "find_text" => {
+            let query = rest.trim_matches('"');
+            let png = grab_temp_png(port)?;
+            let hits = ocr::find_text_in_png(&png, query, None)?;
+            if let Some(h) = hits.first() {
+                log(format!("[:{port}] find_text \"{query}\" -> ({},{}) pass={} \"{}\"", h.cx, h.cy, h.pass, h.text));
+            } else {
+                log(format!("[:{port}] find_text \"{query}\" -> not found"));
+            }
+        }
+        "wait_text" => {
+            let (query, timeout) = if let Some(q) = rest.strip_prefix('"').and_then(|s| s.split_once('"')) {
+                (q.0, q.1.trim().parse::<u64>().unwrap_or(8000))
+            } else {
+                let q = parts.first().copied().unwrap_or("");
+                let t = parts.get(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(8000);
+                (q, t)
+            };
+            let deadline = std::time::Instant::now() + Duration::from_millis(timeout);
+            loop {
+                let png = grab_temp_png(port)?;
+                let hits = ocr::find_text_in_png(&png, query, None)?;
+                if let Some(h) = hits.first() {
+                    log(format!("[:{port}] wait_text \"{query}\" matched ({},{}) pass={}", h.cx, h.cy, h.pass));
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("wait_text \"{query}\" timed out after {timeout}ms"));
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        }
+        "tap_text" => {
+            let (query, hold) = if let Some(q) = rest.strip_prefix('"').and_then(|s| s.split_once('"')) {
+                (q.0, q.1.trim().parse::<u64>().unwrap_or(80))
+            } else {
+                let q = parts.first().copied().unwrap_or("");
+                let h = parts.get(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(80);
+                (q, h)
+            };
+            let png = grab_temp_png(port)?;
+            let hits = ocr::find_text_in_png(&png, query, None)?;
+            let h = hits.first().ok_or_else(|| format!("tap_text \"{query}\" not found"))?;
+            mcp_call(port, "touch", &format!("{{\"action\":0,\"x\":{},\"y\":{}}}", h.cx, h.cy), 1500)?;
+            std::thread::sleep(Duration::from_millis(hold));
+            mcp_call(port, "touch", &format!("{{\"action\":1,\"x\":{},\"y\":{}}}", h.cx, h.cy), 1500)?;
+            log(format!("[:{port}] tap_text \"{query}\" -> ({},{}) pass={}", h.cx, h.cy, h.pass));
+        }
+        "if_text" => {
+            let (query, sub_cmd) = if let Some(q) = rest.strip_prefix('"').and_then(|s| s.split_once('"')) {
+                (q.0, q.1.trim().to_string())
+            } else {
+                (parts.first().copied().unwrap_or(""), parts.get(1..).map(|s| s.join(" ")).unwrap_or_default())
+            };
+            let png = grab_temp_png(port)?;
+            let hits = ocr::find_text_in_png(&png, query, None)?;
+            if !hits.is_empty() && !sub_cmd.is_empty() {
+                run_single_cmd(port, &sub_cmd, loop_i, rng, log)?;
+            }
+        }
+        "swipe" => {
+            let x1: f32 = parts.first().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let y1: f32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let x2: f32 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let y2: f32 = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let steps: i32 = parts.get(4).and_then(|v| v.parse().ok()).unwrap_or(12);
+            mcp_call(port, "swipe", &format!("{{\"x1\":{x1},\"y1\":{y1},\"x2\":{x2},\"y2\":{y2},\"steps\":{steps}}}"), 2500)?;
+            log(format!("[:{port}] swipe ({x1},{y1})->({x2},{y2})"));
+        }
+        "text" => {
+            let unquoted = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(rest);
+            mcp_call(port, "text", &format!("{{\"text\":\"{}\"}}", json_escape(unquoted)), 1500)?;
+            log(format!("[:{port}] text \"{unquoted}\""));
+        }
+        "key" => {
+            let code: i32 = parts.first().and_then(|v| v.parse().ok()).ok_or("key: missing code")?;
+            mcp_call(port, "press_key", &format!("{{\"code\":{code}}}"), 1500)?;
+            log(format!("[:{port}] key {code}"));
+        }
+        "home" => { mcp_call(port, "home", "{}", 1500)?; log(format!("[:{port}] home")); }
+        "back" => { mcp_call(port, "back", "{}", 1500)?; log(format!("[:{port}] back")); }
+        "scroll" => {
+            let x: f32 = parts.first().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let y: f32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let dx: f32 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let dy: f32 = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            mcp_call(port, "scroll", &format!("{{\"x\":{x},\"y\":{y},\"dx\":{dx},\"dy\":{dy}}}"), 1500)?;
+            log(format!("[:{port}] scroll dx={dx} dy={dy}"));
+        }
+        "rotate" => {
+            let to = parts.first().copied().unwrap_or("");
+            mcp_call(port, "rotate", &format!("{{\"orientation\":\"{}\"}}", json_escape(to)), 1500)?;
+            log(format!("[:{port}] rotate"));
+        }
+        "fps" => {
+            let fps: i32 = parts.first().and_then(|v| v.parse().ok()).unwrap_or(60);
+            mcp_call(port, "set_fps", &format!("{{\"fps\":{fps}}}"), 1500)?;
+            log(format!("[:{port}] fps {fps}"));
+        }
+        "game" => {
+            let mode = parts.first().copied().unwrap_or("auto");
+            mcp_call(port, "set_game_mode", &format!("{{\"mode\":\"{}\"}}", json_escape(mode)), 1500)?;
+            log(format!("[:{port}] game {mode}"));
+        }
+        "shot" => {
+            let name = parts.first().copied().unwrap_or("shot_{i}.png").replace("{i}", &(loop_i + 1).to_string());
+            let r = mcp_call(port, "screenshot", "{}", 4000)?;
+            if let Some(b64) = json_str_field(&r, "data") {
+                if let Some(png) = b64_decode(&b64) {
+                    std::fs::write(&name, &png).map_err(|e| format!("write {name}: {e}"))?;
+                    log(format!("[:{port}] shot -> {name} ({} bytes)", png.len()));
+                } else { log(format!("[:{port}] shot decode failed")); }
+            } else { log(format!("[:{port}] shot failed (no image data)")); }
+        }
+        other => return Err(format!("unknown command: {other}")),
+    }
+    Ok(())
+}
+
+fn run_macro_on_port<F: FnMut(String)>(port: u16, file: &Path, loops: u32, mut log: F) -> Result<(), String> {
+    let raw = std::fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+    let cmds: Vec<&str> = raw.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+    if cmds.is_empty() { return Err("macro file is empty".into()); }
+    let mut rng = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x1234_5678_9abc_def0)
+        ^ (port as u64);
+    for i in 0..loops {
+        if loops > 1 { log(format!("[:{port}] --- loop {}/{} ---", i + 1, loops)); }
+        for line in &cmds {
+            run_single_cmd(port, line, i, &mut rng, &mut log)?;
         }
     }
     log(format!("[:{port}] Macro finished."));
