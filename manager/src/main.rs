@@ -719,6 +719,7 @@ mod gui {
         fn SetTimer(w: H, id: usize, ms: u32, f: isize) -> usize;
         fn KillTimer(w: H, id: usize) -> i32;
         fn MessageBoxW(w: H, text: *const u16, cap: *const u16, ty: u32) -> i32;
+        fn GetDpiForWindow(w: H) -> u32;
     }
     #[link(name = "gdi32")]
     extern "system" {
@@ -786,6 +787,7 @@ mod gui {
 
     enum Hit {
         NewInstance,
+        OpenUrl,
         Toggle(String, u16),
         Stop(String, u16),
     }
@@ -795,6 +797,8 @@ mod gui {
         server_url: String,
         bin_name: String,
         hits: Vec<(Rect, Hit)>,
+        dpi: i32,
+        font_title: H,
         font: H,
         font_bold: H,
         font_small: H,
@@ -845,16 +849,26 @@ mod gui {
 
         let u = ui();
         u.hits.clear();
+        let dpi = u.dpi.max(96);
+        let sc = |v: i32| v * dpi / 96;
 
         // Background
         fill_rect(hdc, &cli, COL_BG);
 
         // Header bar
-        let hdr = Rect { l: 0, t: 0, r: cw, b: 64 };
+        let hdr_h = sc(80);
+        let hdr = Rect { l: 0, t: 0, r: cw, b: hdr_h };
         fill_rect(hdc, &hdr, COL_CARD);
-        fill_rect(hdc, &Rect { l: 0, t: 63, r: cw, b: 64 }, COL_BORDER);
+        fill_rect(hdc, &Rect { l: 0, t: hdr_h - 1, r: cw, b: hdr_h }, COL_BORDER);
 
-        draw_text(hdc, u.font_bold, COL_TEXT, "Tinydroid Manager", Rect { l: 20, t: 10, r: cw - 240, b: 36 }, 0x20);
+        draw_text(
+            hdc,
+            u.font_title,
+            COL_TEXT,
+            "Tinydroid Manager",
+            Rect { l: sc(22), t: sc(12), r: cw - sc(270), b: sc(44) },
+            0x20,
+        );
 
         let snap: Vec<CardSnapshot> = {
             let st = u.state.lock().unwrap();
@@ -874,25 +888,37 @@ mod gui {
                 .collect()
         };
 
-        let subtitle = format!(
-            "Serwer: {}  •  {} instancji  •  {}",
-            u.server_url,
-            snap.len(),
-            u.bin_name
+        // Clickable server URL link
+        let prefix = "Serwer: ";
+        let prefix_rc = Rect { l: sc(22), t: sc(46), r: sc(80), b: sc(72) };
+        draw_text(hdc, u.font_small, COL_MUTED, prefix, prefix_rc, 0x20);
+        let link_l = sc(80);
+        let link_w = sc(175);
+        let link_rc = Rect { l: link_l, t: sc(46), r: link_l + link_w, b: sc(72) };
+        draw_text(hdc, u.font_small, COL_ACCENT, &u.server_url, link_rc, 0x20);
+        u.hits.push((link_rc, Hit::OpenUrl));
+
+        let meta_txt = format!("•  {} instancji  •  {}", snap.len(), u.bin_name);
+        draw_text(
+            hdc,
+            u.font_small,
+            COL_MUTED,
+            &meta_txt,
+            Rect { l: link_rc.r + sc(4), t: sc(46), r: cw - sc(270), b: sc(72) },
+            0x20,
         );
-        draw_text(hdc, u.font_small, COL_MUTED, &subtitle, Rect { l: 20, t: 36, r: cw - 240, b: 58 }, 0x20);
 
         // "+ Nowa instancja" button
-        let new_btn = Rect { l: (cw - 210).max(200), t: 15, r: cw - 20, b: 49 };
+        let new_btn = Rect { l: (cw - sc(250)).max(sc(280)), t: sc(20), r: cw - sc(22), b: sc(60) };
         fill_rect(hdc, &new_btn, COL_ACCENT);
         draw_text(hdc, u.font_bold, 0x00ff_ffff, "+ Nowa instancja (--tray)", new_btn, 0x25);
         u.hits.push((new_btn, Hit::NewInstance));
 
         // Cards grid
-        let pad = 18;
-        let card_w = 210;
-        let card_h = 390;
-        let preview_h = 280;
+        let pad = sc(20);
+        let card_w = sc(260);
+        let card_h = sc(470);
+        let preview_h = sc(330);
         let cols = ((cw - pad) / (card_w + pad)).max(1);
 
         if snap.is_empty() {
@@ -901,7 +927,7 @@ mod gui {
                 u.font,
                 COL_MUTED,
                 "Brak aktywnych instancji. Kliknij „+ Nowa instancja (--tray)”.",
-                Rect { l: 20, t: 140, r: cw - 20, b: 200 },
+                Rect { l: sc(20), t: hdr_h + sc(80), r: cw - sc(20), b: hdr_h + sc(150) },
                 0x25,
             );
         } else {
@@ -909,7 +935,7 @@ mod gui {
                 let col = (i as i32) % cols;
                 let row = (i as i32) / cols;
                 let x = pad + col * (card_w + pad);
-                let y = 80 + row * (card_h + pad);
+                let y = hdr_h + pad + row * (card_h + pad);
                 let card = Rect { l: x, t: y, r: x + card_w, b: y + card_h };
                 fill_rect(hdc, &card, COL_CARD);
                 frame_rect(hdc, &card, COL_BORDER);
@@ -971,33 +997,33 @@ mod gui {
                     "Widoczna"
                 };
                 let status_col = if c.online { COL_OK } else { COL_MUTED };
-                let badge = Rect { l: prv.r - 68, t: prv.t + 6, r: prv.r - 6, b: prv.t + 26 };
+                let badge = Rect { l: prv.r - sc(82), t: prv.t + sc(8), r: prv.r - sc(8), b: prv.t + sc(32) };
                 fill_rect(hdc, &badge, 0x0011_11_11);
                 draw_text(hdc, u.font_small, status_col, status_txt, badge, 0x25);
 
                 // Metadata
-                draw_text(hdc, u.font_bold, COL_TEXT, &c.id, Rect { l: x + 10, t: y + preview_h + 6, r: x + card_w - 10, b: y + preview_h + 26 }, 0x20);
+                draw_text(hdc, u.font_bold, COL_TEXT, &c.id, Rect { l: x + sc(12), t: y + preview_h + sc(8), r: x + card_w - sc(12), b: y + preview_h + sc(32) }, 0x20);
                 let pkg = if c.package.is_empty() { "—" } else { c.package.as_str() };
-                draw_text(hdc, u.font_small, COL_MUTED, pkg, Rect { l: x + 10, t: y + preview_h + 26, r: x + card_w - 10, b: y + preview_h + 44 }, 0x20);
+                draw_text(hdc, u.font_small, COL_MUTED, pkg, Rect { l: x + sc(12), t: y + preview_h + sc(32), r: x + card_w - sc(12), b: y + preview_h + sc(52) }, 0x20);
                 let stats = if c.online {
                     format!("{} MB RAM • Java {:.1} MB", c.rss_kb / 1024, c.java_heap_kb as f64 / 1024.0)
                 } else {
                     "—".into()
                 };
-                draw_text(hdc, u.font_small, COL_MUTED, &stats, Rect { l: x + 10, t: y + preview_h + 44, r: x + card_w - 10, b: y + preview_h + 60 }, 0x20);
+                draw_text(hdc, u.font_small, COL_MUTED, &stats, Rect { l: x + sc(12), t: y + preview_h + sc(52), r: x + card_w - sc(12), b: y + preview_h + sc(72) }, 0x20);
                 let ports = if c.adb_port > 0 {
                     format!("MCP :{} • ADB :{}", c.mcp_port, c.adb_port)
                 } else {
                     format!("MCP :{}", c.mcp_port)
                 };
-                draw_text(hdc, u.font_small, COL_MUTED, &ports, Rect { l: x + 10, t: y + preview_h + 60, r: x + card_w - 10, b: y + preview_h + 76 }, 0x20);
+                draw_text(hdc, u.font_small, COL_MUTED, &ports, Rect { l: x + sc(12), t: y + preview_h + sc(72), r: x + card_w - sc(12), b: y + preview_h + sc(92) }, 0x20);
 
                 // Single toggle button + Stop button
-                let btn_y1 = y + card_h - 34;
-                let btn_y2 = y + card_h - 8;
+                let btn_y1 = y + card_h - sc(42);
+                let btn_y2 = y + card_h - sc(10);
                 let mid = x + card_w / 2;
-                let toggle_rc = Rect { l: x + 8, t: btn_y1, r: mid - 4, b: btn_y2 };
-                let stop_rc = Rect { l: mid + 4, t: btn_y1, r: x + card_w - 8, b: btn_y2 };
+                let toggle_rc = Rect { l: x + sc(10), t: btn_y1, r: mid - sc(5), b: btn_y2 };
+                let stop_rc = Rect { l: mid + sc(5), t: btn_y1, r: x + card_w - sc(10), b: btn_y2 };
                 fill_rect(hdc, &toggle_rc, COL_BTN);
                 frame_rect(hdc, &toggle_rc, COL_BORDER);
                 draw_text(hdc, u.font_small, COL_TEXT, if c.hidden { "Pokaż" } else { "Ukryj" }, toggle_rc, 0x25);
@@ -1035,6 +1061,7 @@ mod gui {
                 let u = ui();
                 let hit = u.hits.iter().find(|(rc, _)| rc.hit(x, y)).map(|(_, h)| match h {
                     Hit::NewInstance => Hit::NewInstance,
+                    Hit::OpenUrl => Hit::OpenUrl,
                     Hit::Toggle(id, p) => Hit::Toggle(id.clone(), *p),
                     Hit::Stop(id, p) => Hit::Stop(id.clone(), *p),
                 });
@@ -1044,6 +1071,11 @@ mod gui {
                         Hit::NewInstance => {
                             let _ = spawn_instance(&st, None);
                             InvalidateRect(hwnd, null(), 0);
+                        }
+                        Hit::OpenUrl => {
+                            let _ = Command::new("rundll32.exe")
+                                .args(["url.dll,FileProtocolHandler", &u.server_url])
+                                .spawn();
                         }
                         Hit::Toggle(id, port) => {
                             // Optimistic flip for instant UI response, MCP call in background thread
@@ -1109,19 +1141,6 @@ mod gui {
     pub fn run(state: Arc<Mutex<State>>, server_url: String, bin_name: String) -> bool {
         unsafe {
             let inst = GetModuleHandleW(null());
-            let font = CreateFontW(15, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
-            let font_bold = CreateFontW(16, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
-            let font_small = CreateFontW(12, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
-            UI = Some(Ui {
-                state,
-                server_url,
-                bin_name,
-                hits: vec![],
-                font,
-                font_bold,
-                font_small,
-                keep_server_alive: false,
-            });
             let cls = wide("TinydroidManager");
             let icon = LoadIconW(inst, 1);
             let wc = WndClassW {
@@ -1147,13 +1166,31 @@ mod gui {
                 0x00cf_0000, // WS_OVERLAPPEDWINDOW
                 120,
                 80,
-                960,
-                620,
+                1140,
+                720,
                 0,
                 0,
                 inst,
                 0,
             );
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let sf = |px: i32| -(px * dpi / 96);
+            let font_title = CreateFontW(sf(22), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            let font = CreateFontW(sf(16), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            let font_bold = CreateFontW(sf(16), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            let font_small = CreateFontW(sf(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            UI = Some(Ui {
+                state,
+                server_url,
+                bin_name,
+                hits: vec![],
+                dpi,
+                font_title,
+                font,
+                font_bold,
+                font_small,
+                keep_server_alive: false,
+            });
             let dark: i32 = 1;
             let _ = DwmSetWindowAttribute(hwnd, 20, &dark, 4);
             ShowWindow(hwnd, 10);

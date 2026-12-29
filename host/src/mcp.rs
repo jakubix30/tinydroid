@@ -217,7 +217,7 @@ fn try_handle_http(inp: &mut Vec<u8>, m: &mut Machine, data_dir: &str, open: &mu
             let sy = y * step;
             for x in 0..tw {
                 let c = px[sy * sw + x * step];
-                out.extend_from_slice(&[c as u8, (c >> 8) as u8, (c >> 16) as u8, 0xff]);
+                out.extend_from_slice(&[(c >> 16) as u8, (c >> 8) as u8, c as u8, 0xff]);
             }
         }
         return Some(out);
