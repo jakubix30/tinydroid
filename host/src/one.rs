@@ -11,11 +11,15 @@ use tinydroid_core::tr;
 pub enum Claim { /* nobody had it */ New, /* the process before this one has left it to it, for the next app */ Heir, /* somebody else has it */ Taken, /* the system does not say whether somebody has it, and why */ Unknown(String) }
 /// With this code a process ends that is not the one
 pub const TAKEN: i32 = 3;
+/// Multiple devices are allowed by default; `--single` restores the original one-device-per-computer lock.
+static SINGLE: AtomicBool = AtomicBool::new(false);
 
 /// Try to get it, for so long
 fn within(most: Duration) -> Claim { let t = Instant::now(); loop { match os::one::claim() { Claim::Taken if t.elapsed() < most => std::thread::sleep(Duration::from_millis(20)), c => return c } } }
 /// Before anything is read or written: this process is the device from now on, or it ends here. `turn`: a script has started it, and it waits until the others are done.
 pub fn claim(o: &mut Opt, turn: bool) {
+    SINGLE.store(o.single, Ordering::Relaxed);
+    if !o.single { return; }
     // a program of an app needs none: it is a part of the device that has started it, and of nobody else's
     if o.program { if !os::one::child() { eprintln!("--program: no app has started this"); std::process::exit(TAKEN); } return; }
     // one that was ended a moment ago may still be on its way out; and on Windows whoever follows another process may be here before that has said so
@@ -59,6 +63,7 @@ pub fn claim(o: &mut Opt, turn: bool) {
 /// In every turn of the device, and every few seconds it does something: is the claim still there? There are tools that take such things away from a running program, to get a second one
 /// beside it. If somebody else has it now, this device is one too many: it saves and ends.
 pub fn look(m: &mut Machine) {
+    if !SINGLE.load(Ordering::Relaxed) { return; }
     static BEGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     static NEXT: AtomicU64 = AtomicU64::new(EVERY);
     const EVERY: u64 = 5;

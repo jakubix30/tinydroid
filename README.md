@@ -27,7 +27,7 @@ An app that somebody is using takes more than one that waits: 25 MB on average o
 
 It is experimental. Most of the open-source apps we tried work, some do not: see [what works](#what-works).
 
-**Tinydroid must not be used for botting, mass account creation, cheating or any other kind of abuse.** That is why it runs [one device per computer](#one-device-per-computer), and no setting changes that.
+> **Fork notice (`jakubix30/tinydroid`):** This fork removes the default one-device-per-computer restriction (multiple instances run side by side by default; pass `--single` to restore the original lock) and adds two MCP integrations: a built-in native MCP HTTP/JSON-RPC server (`--mcp [PORT]`) and a standalone `adb` MCP stdio wrapper (`tools/mcp-adb/`). See [Multiple instances & MCP](#multiple-instances-and-mcp) below.
 
 ## Get it
 
@@ -64,13 +64,30 @@ Emulators run a whole phone: a kernel, its drivers, some hundred processes. Tiny
 
 The details are in [an architecture document](docs/architecture.md).
 
-## One device per computer
+## Multiple instances and MCP
 
-Tinydroid is made for trying and developing apps, so it cannot be used to run a farm of phones. This is part of the source code, not a setting:
+This fork runs **multiple Tinydroid instances by default**. Pass `--single` to restore the original one-device-per-computer lock.
 
-- A computer runs one Tinydroid. Starting it again shows the window that is already open.
-- `adb` and scripts can tap, type and read the views only in apps that you are developing (debuggable ones).
-- It has no replacement for Google's services, no root, and says honestly that it is Tinydroid. Apps that insist on a certified phone will not run.
+When running multiple instances simultaneously, give each instance its own data folder and ports:
+
+    tinydroid.exe --data D:\td\inst1 --adb 5555 --mcp 8088
+    tinydroid.exe --data D:\td\inst2 --adb 5557 --mcp 8089
+
+Two MCP integrations are included:
+
+1. **Native MCP (built into `tinydroid`, `--mcp [PORT]`, default `8088`)**
+   - HTTP/JSON-RPC 2.0 endpoint on `http://127.0.0.1:<port>/mcp` (health check at `/health`).
+   - Direct framebuffer `screenshot`, `tap`, `touch`, `swipe`, `key`, `press_key`, `home`, `back`, `text`, `scroll`, `rotate`, `set_fps`, `set_game_mode`, `open_apk`, `get_screen_info`.
+   - Works on **both debuggable and release apps** (same input path as the window/`--serve`).
+   - Optional stdio bridge for stdio-only MCP clients: `node tools/mcp-native/bridge.mjs http://127.0.0.1:8088/mcp`.
+2. **ADB MCP wrapper (`tools/mcp-adb/server.mjs`)**
+   - Zero-dependency Node.js stdio MCP server that manages multiple Tinydroid instances (`start_instance`, `stop_instance`, `list_instances`) and wraps `adb` (`install`, `uninstall`, `shell`, `am_start`, `pm_list`, `logcat`, `screencap`, `push`, `pull`, `input`, `uiautomator_dump`).
+   - On Tinydroid, `adb input` and `uiautomator dump` remain limited to `android:debuggable` apps; use the native MCP server when you need full UI interaction on release apps.
+
+## Upstream notes (root & services)
+
+- It has no replacement for Google's services, no root (`ro.debuggable=0`, `ro.secure=1`), and says honestly that it is Tinydroid. Apps that insist on a certified phone will not run.
+- For network inspection, `--proxy URL` is built in, and host-side app data lives directly inside the `--data` folder.
 
 ## What works
 

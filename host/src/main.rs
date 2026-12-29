@@ -19,6 +19,7 @@ mod console;
 mod disk;
 mod fonts;
 mod link;
+mod mcp;
 mod net;
 mod one;
 #[cfg(unix)]
@@ -163,15 +164,16 @@ fn linked(o: &mut Opt) -> bool {
     match link::hand(&o.data, u) { Ok(None) => false, Ok(a) => { o.open = a; true } Err(()) => { eprintln!("nobody waits for this address"); false } }
 }
 /// Start over in the same process with another app. Nothing of the old one stays in memory.
-fn become_(open: &str, script: &str, age: f64, keep: Option<String>, m: &mut Machine, adb: &mut Option<adb::Adb>, talk: &mut Option<console::Talk>) -> ! {
+fn become_(open: &str, script: &str, age: f64, keep: Option<String>, m: &mut Machine, adb: &mut Option<adb::Adb>, mcp: &mut Option<mcp::Mcp>, talk: &mut Option<console::Talk>) -> ! {
     tinydroid_core::hands::halt();
     if let Some(t) = talk { t.leave(); }
     let mut v: Vec<String> = ["--open", open, "--script", script, "--age"].iter().map(|x| x.to_string()).collect();
     v.push(age.to_string());
     let mut a = std::env::args().skip(1);
-    while let Some(x) = a.next() { if ["--open", "--script", "--age", "--fds", "--adb-fds"].contains(&x.as_str()) { a.next(); } else if x == "--link" { break; } else { v.push(x); } }
+    while let Some(x) = a.next() { if ["--open", "--script", "--age", "--fds", "--adb-fds", "--mcp-fds"].contains(&x.as_str()) { a.next(); } else if x == "--link" { break; } else { v.push(x); } }
     if let Some(k) = keep { v.push("--fds".into()); v.push(k); }
     if let Some(a) = adb { a.finish(m); v.push("--adb-fds".into()); v.push(a.keep()); }
+    if let Some(s) = mcp { v.push("--mcp-fds".into()); v.push(s.keep()); }
     leave(m);
     os::again(&v)
 }
@@ -198,6 +200,8 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --share DIR      a folder of this computer that apps see as /sdcard/Computer
   --sim CC         a SIM card from this country, e.g. id or my, to try apps with (default: no card)
   --adb [PORT]     let adb of this computer connect to port 5555 or another one; --no-adb: do not
+  --mcp [PORT]     start native MCP HTTP/JSON-RPC server on localhost (default port 8088)
+  --single         allow only one device per computer (original Tinydroid behavior)
   --budget MB      give file pages back and pack unused memory above this (default 50)
   --no-pack        never pack memory
   --no-jit         never translate native code of apps, only interpret it (as TINYDROID_JIT=0 does)
@@ -213,7 +217,7 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --script \"...\"  headless: wait ms; tap x y; swipe x y x y ms; key n; text s; rotate 0|1; shot f.png; mem.
                    What touches or reads an app (tap, swipe, key, text ...) works for apps under development (android:debuggable)
   --log 2..7       least important message to print";
-struct Opt { link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<u32>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
+struct Opt { link: Option<String>, speaks: Option<String>, console: bool, single: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<u32>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, mcp: Option<u16>, mfds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
 /// The kinds of --trace, by name
 fn traces(v: &str) -> u32 { v.split(',').map(|t| match t { "class" => T_CLASS, "call" => T_CALL, "exc" => T_EXC, "native" => T_NATIVE, "gc" => T_GC, "thread" => T_THREAD, "jni" => T_JNI, "svc" => T_SVC, "step" => T_STEP, "slow" => T_SLOW, _ => 0 }).fold(0, |x, y| x | y) }
 fn main() {
@@ -225,7 +229,7 @@ fn main() {
     if std::env::var("TINYDROID_HEAP").is_ok() { prof::begin(); }
     #[cfg(feature = "trace")]
     if std::env::var_os("TINYDROID_USED").is_some() { tinydroid_core::dex::used::ON.store(true, std::sync::atomic::Ordering::Relaxed); }
-    let mut o = Opt { link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
+    let mut o = Opt { link: None, speaks: None, console: false, single: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, mcp: None, mfds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let mut raw: Vec<String> = vec![];
@@ -245,6 +249,9 @@ fn main() {
             "--adb" => match v.parse() { Ok(p) => o.adb = Some(p), Err(_) => { o.adb = Some(5555); i -= 1; } },
             "--no-adb" => { noadb = true; i -= 1; }
             "--adb-fds" => o.afds = Some(v),
+            "--mcp" => match v.parse() { Ok(p) => o.mcp = Some(p), Err(_) => { o.mcp = Some(mcp::DEFAULT_PORT); i -= 1; } },
+            "--mcp-fds" => o.mfds = Some(v),
+            "--single" => { o.single = true; i -= 1; }
             #[cfg(windows)]
             "--from" => o.from = v.parse().unwrap_or(0),
             #[cfg(windows)]
@@ -480,11 +487,12 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     // adb: connections go through the change to another app
     let kept = o.afds.as_deref().and_then(|k| adb::Adb::resume(k, &mut m));
     let mut adb: Option<adb::Adb> = kept.or_else(|| { let p = o.adb?; match adb::Adb::new(p, &mut m) { Ok(a) => { if o.age == 0. { adb::Adb::hello(p); } Some(a) } Err(e) => { eprintln!("{e}"); None } } });
+    let mut mcp_srv: Option<mcp::Mcp> = o.mfds.as_deref().and_then(mcp::Mcp::resume).or_else(|| { let p = o.mcp?; match mcp::Mcp::new(p) { Ok(s) => { eprintln!("mcp: listening on http://127.0.0.1:{p}/mcp"); Some(s) } Err(e) => { eprintln!("{e}"); None } } });
     m.open(&guest)?;
     let cmds: Vec<String> = o.script.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).flat_map(roam::parts).collect();
     let at = std::cell::Cell::new(0usize);
     #[cfg(windows)]
-    if o.window { return window(o, m, guest, t0, sound, adb); }
+    if o.window { return window(o, m, guest, t0, sound, adb, mcp_srv); }
     // names of the windows that were drawn, for "until"
     let drawn = std::cell::RefCell::new(String::new());
     // where one could tap, for "roam"
@@ -507,9 +515,10 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
                 // one app at a time: the next one gets a process without any past
                 let left = end.saturating_sub(m.vm.host.now()) / 1_000_000;
                 let rest = std::iter::once(format!("wait {left}")).chain(cmds[at.get() + 1..].iter().cloned()).collect::<Vec<_>>().join("; ");
-                become_(&to, &rest, t0.elapsed().as_secs_f64(), None, m, &mut adb, &mut None);
+                become_(&to, &rest, t0.elapsed().as_secs_f64(), None, m, &mut adb, &mut mcp_srv, &mut None);
             }
             let d = adb.as_mut().map_or(d, |a| d.min(a.pump(m)));
+            let d = mcp_srv.as_mut().map_or(d, |s| d.min(s.pump(m)));
             let d = m.rest(d);
             let now = m.vm.host.now();
             if now >= end || m.vm.exit_code.is_some() { break; }
@@ -530,21 +539,23 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
             one::look(&mut m);
             for e in m.events() {
                 let to = match e { Event::Home => String::new(), Event::Open(x) => x, Event::Keyboard(b) => { w.borrow_mut().tell(&format!("keyboard {}", b as i32)); continue; } Event::Crash(s) => { eprintln!("crash: {s}"); fell(&mut m, Some((&guest, &s))); continue; } Event::Drawn(_) => { fell(&mut m, None); continue; } Event::Other(s) if s.starts_with("fps ") || s.starts_with("typing ") || s.starts_with("caret ") || s.starts_with("url http") || s.starts_with("language ") => { w.borrow_mut().tell(&s); continue; } Event::Other(s) if s.starts_with("reveal ") => { if let Some(p) = outside(&o.data, &o.share, &s[7..]) { println!("{p}"); } continue; } Event::Other(s) if s == "pick" => { let t = tr!("Put the .apk file into {0}/data/app", o.data); tinydroid_core::fw::sysui::toast(&mut m.vm, &t, 5000); continue; } _ => continue };
-                become_(&to, "", t0.elapsed().as_secs_f64(), w.borrow().keep(), &mut m, &mut adb, &mut talk);
+                become_(&to, "", t0.elapsed().as_secs_f64(), w.borrow().keep(), &mut m, &mut adb, &mut mcp_srv, &mut talk);
             }
-            if m.vm.exit_code.is_some() { become_("", "", t0.elapsed().as_secs_f64(), w.borrow().keep(), &mut m, &mut adb, &mut talk); }
+            if m.vm.exit_code.is_some() { become_("", "", t0.elapsed().as_secs_f64(), w.borrow().keep(), &mut m, &mut adb, &mut mcp_srv, &mut talk); }
             w.borrow_mut().pump(&mut m);
-            let to = w.borrow_mut().open.take();
-            if let Some(a) = to { become_(&a, "", t0.elapsed().as_secs_f64(), w.borrow().keep(), &mut m, &mut adb, &mut talk); }
+            let to = w.borrow_mut().open.take().or_else(|| mcp_srv.as_mut().and_then(|s| s.open.take()));
+            if let Some(a) = to { become_(&a, "", t0.elapsed().as_secs_f64(), w.borrow().keep(), &mut m, &mut adb, &mut mcp_srv, &mut talk); }
             { let mut s = sound.borrow_mut(); s.on = w.borrow().listening(); if s.pcm.len() >= 960 || !s.on { if s.on { w.borrow_mut().hear(&s.pcm); } s.pcm.clear(); } }
             let now = std::time::Instant::now();
             if now >= next { next = now + std::time::Duration::from_secs(1); let s = os::usage(); let web = tinydroid_core::fw::web::memory(&mut m.vm); w.borrow_mut().tell(&format!("mem {}{}", tr!("{0} MB RAM, {1} MB of it can't be released", (s.0 + 512) >> 10, (s.2 + 512) >> 10), if web == 0 { String::new() } else { format!("; {}", tr!("browser for web pages: {0} MB", (web + 512) >> 10)) })); }
             let d = adb.as_mut().map_or(d, |a| d.min(a.pump(&mut m)));
+            let d = mcp_srv.as_mut().map_or(d, |s| d.min(s.pump(&mut m)));
             let d = talk.as_mut().map_or(d, |t| d.min(t.pump(&mut m)));
             let d = m.rest(d);
             if d > 0 {
                 #[allow(unused_mut)]
                 let mut l = adb.as_ref().map_or(vec![], |a| a.socks());
+                if let Some(s) = &mcp_srv { l.extend(s.socks()); }
                 #[cfg(unix)]
                 l.extend(talk.as_ref().and_then(|t| t.sock()));
                 w.borrow().sleep(d.min(1_000_000_000), l);
@@ -909,7 +920,7 @@ fn fell(m: &mut Machine, what: Option<(&str, &str)>) {
     } else if let Ok(t) = std::env::var(SAY) { std::env::remove_var(SAY); if let Some((ms, t)) = t.split_once(' ') { tinydroid_core::fw::sysui::toast(&mut m.vm, t, ms.parse().unwrap_or(0)); } }
 }
 #[cfg(windows)]
-fn window(o: Opt, mut m: Machine, guest: String, t0: std::time::Instant, sound: std::rc::Rc<std::cell::RefCell<Sound>>, mut adb: Option<adb::Adb>) -> Result<(), String> {
+fn window(o: Opt, mut m: Machine, guest: String, t0: std::time::Instant, sound: std::rc::Rc<std::cell::RefCell<Sound>>, mut adb: Option<adb::Adb>, mut mcp_srv: Option<mcp::Mcp>) -> Result<(), String> {
     use os::window::{self as w, Ask};
     sound.borrow_mut().on = true;
     let mut next = std::time::Instant::now();
@@ -926,18 +937,19 @@ fn window(o: Opt, mut m: Machine, guest: String, t0: std::time::Instant, sound: 
     if died.is_some() { tally::crashed(); }
     let mut talk = if o.console { console::Talk::new(&mut m, o.from) } else { None };
     // what this process was started with, without what was for it alone
-    let same = || { let (mut v, mut a) = (vec![], std::env::args().skip(1)); while let Some(x) = a.next() { if ["--open", "--age", "--from", "--adb-fds", "--died", "--rose"].contains(&x.as_str()) { a.next(); } else if x == "--link" { break; } else { v.push(x); } } v };
+    let same = || { let (mut v, mut a) = (vec![], std::env::args().skip(1)); while let Some(x) = a.next() { if ["--open", "--age", "--from", "--adb-fds", "--mcp-fds", "--died", "--rose"].contains(&x.as_str()) { a.next(); } else if x == "--link" { break; } else { v.push(x); } } v };
     {
         let old = ["--age".to_string(), t0.elapsed().as_secs_f64().max(1.).to_string()];
         let app = [&["--open".to_string(), guest.clone()], &old[..], &same()].concat();
         w::remember((!guest.is_empty()).then_some(&app[..]), &[&old[..], &same()].concat());
     }
-    let go = |to: &str, m: &mut Machine, adb: &mut Option<adb::Adb>| -> ! {
+    let go = |to: &str, m: &mut Machine, adb: &mut Option<adb::Adb>, mcp_srv: &mut Option<mcp::Mcp>| -> ! {
         let from = w::ms();
         tinydroid_core::hands::halt();
         let mut v = vec!["--open".to_string(), to.into(), "--age".into(), t0.elapsed().as_secs_f64().to_string()];
         v.extend(same());
         if let Some(a) = adb { a.finish(m); v.push("--adb-fds".into()); v.push(a.keep()); }
+        if let Some(s) = mcp_srv { v.push("--mcp-fds".into()); v.push(s.keep()); }
         leave(m);
         std::env::set_var("TINYDROID_LEFT", format!("{from} {}", w::ms()));
         w::next(&v)
@@ -952,8 +964,8 @@ fn window(o: Opt, mut m: Machine, guest: String, t0: std::time::Instant, sound: 
         for e in m.events() {
             match e {
                 Event::Home if close.is_some() => end(&mut m),
-                Event::Home => go("", &mut m, &mut adb),
-                Event::Open(x) => go(&x, &mut m, &mut adb),
+                Event::Home => go("", &mut m, &mut adb, &mut mcp_srv),
+                Event::Open(x) => go(&x, &mut m, &mut adb, &mut mcp_srv),
                 Event::Drawn(_) => { w::drawn(); fell(&mut m, None); if let Some(c) = died.take() { tinydroid_core::fw::sysui::toast(&mut m.vm, &format!("{c} {}", details()), 8000); } }
                 Event::Crash(s) => { eprintln!("crash: {s}"); fell(&mut m, Some((&guest, &s))); }
                 Event::Other(s) if s.starts_with("mute ") => os::MUTE.store(s.ends_with('1') as u32, std::sync::atomic::Ordering::Relaxed),
@@ -971,7 +983,7 @@ fn window(o: Opt, mut m: Machine, guest: String, t0: std::time::Instant, sound: 
         }
         for a in w::asks() {
             match a {
-                Ask::Install(p) => go(&p, &mut m, &mut adb),
+                Ask::Install(p) => go(&p, &mut m, &mut adb, &mut mcp_srv),
                 Ask::Link(u) => link::arrived(&mut m, &o.data, &u),
                 Ask::Say(t) => { tinydroid_core::fw::sysui::toast(&mut m.vm, &t, 5000); }
                 Ask::Fps(n) => m.fps(n),
@@ -984,16 +996,17 @@ fn window(o: Opt, mut m: Machine, guest: String, t0: std::time::Instant, sound: 
                     if card && w::most().map_or(false, |s| s.0 > o.cfg.w) { tinydroid_core::fw::sysui::toast(&mut m.vm, tr!("The next time you open this game, its picture will be as sharp as the monitor. F11 brings the window back."), 6000); }
                 }
                 Ask::Game(how) => m.game(how),
-                Ask::Net => { let on = !o.cfg.net; let _ = std::fs::write(format!("{}\\network", std::env::var("TINYDROID_DATA").unwrap_or_default()), if on { "1" } else { "0" }); go(&guest, &mut m, &mut adb) }
+                Ask::Net => { let on = !o.cfg.net; let _ = std::fs::write(format!("{}\\network", std::env::var("TINYDROID_DATA").unwrap_or_default()), if on { "1" } else { "0" }); go(&guest, &mut m, &mut adb, &mut mcp_srv) }
                 // an app in front gets the time to save, as if somebody had pressed Home
                 Ask::Close => { if guest.is_empty() || close.is_some() { end(&mut m); } close = Some(std::time::Instant::now()); m.key(0, 3, 0); m.key(1, 3, 0); }
             }
         }
         // the app does not answer any more, and its user does not want to wait for it
-        if os::MUTE.load(std::sync::atomic::Ordering::Relaxed) == 2 { fell(&mut m, Some((&guest, ""))); go(&guest, &mut m, &mut adb); }
+        if os::MUTE.load(std::sync::atomic::Ordering::Relaxed) == 2 { fell(&mut m, Some((&guest, ""))); go(&guest, &mut m, &mut adb, &mut mcp_srv); }
         // the home screen and its settings stay in this process, so nobody says that they have saved; but then nothing is left to do for a while
         if close.is_some_and(|c| { let t = c.elapsed().as_millis(); t > 2500 || t > 250 && d > 80_000_000 }) { end(&mut m); }
-        if m.vm.exit_code.is_some() { if close.is_some() { end(&mut m); } go("", &mut m, &mut adb); }
+        if m.vm.exit_code.is_some() { if close.is_some() { end(&mut m); } go("", &mut m, &mut adb, &mut mcp_srv); }
+        if let Some(p) = mcp_srv.as_mut().and_then(|s| s.open.take()) { go(&p, &mut m, &mut adb, &mut mcp_srv); }
         w::pump(&mut m);
         { let mut s = sound.borrow_mut(); if !s.pcm.is_empty() { os::sound::play(&s.pcm); s.pcm.clear(); } }
         let now = std::time::Instant::now();
@@ -1010,6 +1023,7 @@ fn window(o: Opt, mut m: Machine, guest: String, t0: std::time::Instant, sound: 
         if now >= next { next = now + std::time::Duration::from_secs(1); let s = os::usage(); let web = tinydroid_core::fw::web::memory(&mut m.vm); w::title(&format!("Tinydroid{}, {} MB RAM{}", if w::playing() { format!(", {}", tr!("game mode")) } else { String::new() }, (s.2 + 512) >> 10, if web == 0 { String::new() } else { format!(" + web {} MB", (web + 512) >> 10) })); }
         // messages wake this loop up, sockets do not: look often while somebody is connected
         let d = adb.as_mut().map_or(d, |a| { let t = a.pump(&mut m); if a.busy() { d.min(t).min(15_000_000) } else { d } });
+        let d = mcp_srv.as_mut().map_or(d, |s| { let t = s.pump(&mut m); if s.busy() { d.min(t).min(15_000_000) } else { d } });
         let d = talk.as_mut().map_or(d, |t| d.min(t.pump(&mut m)));
         m.rest(d).min(if close.is_some() { 20_000_000 } else { 1_000_000_000 })
     })
