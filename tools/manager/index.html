@@ -48,8 +48,9 @@
       <div id="status" style="font-size:12px;color:var(--muted)">Ładowanie...</div>
     </div>
     <div class="controls">
-      <input id="apkPath" placeholder="Opcjonalna ścieżka APK" size="22">
-      <input id="proxyInput" placeholder="Proxy URL (opcjonalnie)" size="20">
+      <input id="apkPath" placeholder="Ścieżka APK" size="18">
+      <input id="proxyInput" placeholder="Proxy URL" size="16">
+      <input id="argsInput" placeholder="Flagi (np. --fake-gms --fps 30)" size="24">
       <button class="primary" onclick="spawnInstance()">+ Nowa (--tray)</button>
       <button onclick="bulk('show_all')">Pokaż wsz.</button>
       <button onclick="bulk('hide_all')">Ukryj wsz.</button>
@@ -94,7 +95,8 @@
     async function spawnInstance() {
       const apk = document.getElementById('apkPath').value.trim();
       const proxy = document.getElementById('proxyInput').value.trim();
-      await api('/api/instances', 'POST', { tray: true, apk: apk || undefined, proxy: proxy || undefined });
+      const extraArgs = document.getElementById('argsInput').value.trim();
+      await api('/api/instances', 'POST', { tray: true, apk: apk || undefined, proxy: proxy || undefined, extraArgs: extraArgs || undefined });
       setTimeout(refresh, 700);
     }
 
@@ -136,8 +138,23 @@
         <label>Proxy URL <input id="cfgProxy" value="${inst.proxy || ''}" placeholder="http://127.0.0.1:8080" style="width:100%"></label>
         <label>Dodatkowe flagi <input id="cfgArgs" value="${inst.extraArgs || ''}" placeholder="--gl cpu --fps 30" style="width:100%"></label>
         <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="cfgWatchdog" ${inst.autoRestart ? 'checked' : ''}> Auto-restart (Watchdog)</label>
-        <button class="primary" onclick="api('/api/instances/${encodeURIComponent(inst.id)}/config','POST',{label:document.getElementById('cfgLabel').value,proxy:document.getElementById('cfgProxy').value,extraArgs:document.getElementById('cfgArgs').value,autoRestart:document.getElementById('cfgWatchdog').checked}).then(()=>{closeModal();refresh();})">Zapisz</button>
+        <div style="display:flex;gap:8px">
+          <button class="primary" style="flex:1" onclick="saveConfig('${inst.id}', true)">Zapisz i restartuj</button>
+          <button onclick="saveConfig('${inst.id}', false)">Tylko zapisz</button>
+        </div>
       `);
+    }
+
+    async function saveConfig(id, restart) {
+      await api(`/api/instances/${encodeURIComponent(id)}/config`, 'POST', {
+        label: document.getElementById('cfgLabel').value,
+        proxy: document.getElementById('cfgProxy').value,
+        extraArgs: document.getElementById('cfgArgs').value,
+        autoRestart: document.getElementById('cfgWatchdog').checked,
+        restart,
+      });
+      closeModal();
+      setTimeout(refresh, restart ? 800 : 200);
     }
 
     async function refresh() {
@@ -186,7 +203,8 @@
                 <button class="clone-f">Klon (pełny)</button>
                 <button class="snaps"></button>
                 <button class="logs">Log</button>
-                <button class="cfg" style="grid-column:1/-1">Ustawienia / Proxy / WD</button>
+                <button class="rest">Restart</button>
+                <button class="cfg">Ustawienia</button>
               </div>
             `;
             el.querySelector('.preview').onclick = () => action(inst.id, 'toggle');
@@ -196,6 +214,7 @@
             el.querySelector('.clone-f').onclick = () => action(inst.id, 'clone', { mode: 'full' });
             el.querySelector('.snaps').onclick = () => openSnapshots(inst.id);
             el.querySelector('.logs').onclick = () => openLog(inst.id);
+            el.querySelector('.rest').onclick = () => action(inst.id, 'restart');
             grid.appendChild(el);
             cards.set(inst.id, el);
           }
@@ -211,7 +230,8 @@
           const rss = inst.info ? `${Math.round(inst.info.rss_kb / 1024)} MB RAM` : '—';
           const java = inst.info ? `Java ${(inst.info.java_heap_kb / 1024).toFixed(1)} MB` : '';
           el.querySelector('.stats').textContent = `${rss} ${java}${inst.autoRestart ? ' • WD' : ''}`.trim();
-          el.querySelector('.ports').textContent = `MCP :${inst.mcpPort}` + (inst.adbPort ? ` • ADB :${inst.adbPort}` : '');
+          const flags = [inst.extraArgs, inst.proxy ? `proxy:${inst.proxy}` : ''].filter(Boolean).join(' • ');
+          el.querySelector('.ports').textContent = `MCP :${inst.mcpPort}` + (inst.adbPort ? ` • ADB :${inst.adbPort}` : '') + (flags ? ` • ${flags}` : '');
           if (inst.online) {
             el.querySelector('img').src = `/api/instances/${encodeURIComponent(inst.id)}/preview.png?t=${ts}`;
           }

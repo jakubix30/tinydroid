@@ -424,6 +424,49 @@ fn clone_and_start(state: &Arc<Mutex<State>>, src_id: &str, mode: CloneMode, lab
     Ok((new_id, mcp_port, adb_port, pid))
 }
 
+fn restart_instance(state: &Arc<Mutex<State>>, id: &str) -> Result<(), String> {
+    let (bin, data_dir, adb_port, mcp_port, proxy, extra_args) = {
+        let mut st = state.lock().unwrap();
+        // Reload instances.json so manual edits made via Notepad take effect on Restart.
+        let disk_profiles = config::load(&st.data_root);
+        if let Some(p) = disk_profiles.get(id) {
+            st.profiles.insert(id.to_string(), p.clone());
+            if let Some(inst) = st.instances.get_mut(id) {
+                if !p.label.is_empty() { inst.label = p.label.clone(); }
+                inst.proxy = p.proxy.clone();
+                inst.extra_args = p.extra_args.clone();
+                inst.auto_restart = p.auto_restart;
+                inst.notes = p.notes.clone();
+            }
+        }
+        let inst = st.instances.get(id).ok_or_else(|| "unknown instance".to_string())?;
+        if inst.external {
+            return Err("cannot restart external instance".into());
+        }
+        (
+            st.bin.clone(),
+            inst.data_dir.clone(),
+            inst.adb_port,
+            inst.mcp_port,
+            inst.proxy.clone(),
+            inst.extra_args.clone(),
+        )
+    };
+    let _ = mcp_call(mcp_port, "quit", 600);
+    std::thread::sleep(Duration::from_millis(250));
+    let mut st = state.lock().unwrap();
+    if let Some(inst) = st.instances.get_mut(id) {
+        if let Some(mut c) = inst.child.take() {
+            let _ = c.kill();
+        }
+        let child = spawn_process(&bin, &data_dir, adb_port, mcp_port, &proxy, &extra_args, None)?;
+        inst.child = Some(child);
+        inst.fail_count = 0;
+        inst.info.online = false;
+    }
+    Ok(())
+}
+
 fn stop_all_instances(state: &Arc<Mutex<State>>) {
     let list: Vec<(u16, Option<Child>)> = {
         let mut st = state.lock().unwrap();
@@ -822,18 +865,35 @@ fn handle_http(mut s: TcpStream, state: Arc<Mutex<State>>) {
             }
 
             if method == "POST" && action == "config" {
-                let mut st = state.lock().unwrap();
-                let Some(inst) = st.instances.get_mut(id) else {
-                    send_http(s, "404 Not Found", "application/json", br#"{"error":"unknown instance"}"#);
-                    return;
-                };
-                if let Some(v) = json_str_field(body, "label") { inst.label = v; }
-                if let Some(v) = json_str_field(body, "proxy") { inst.proxy = v; }
-                if let Some(v) = json_str_field(body, "extraArgs") { inst.extra_args = v; }
-                if let Some(v) = json_bool_field(body, "autoRestart") { inst.auto_restart = v; }
-                if let Some(v) = json_str_field(body, "notes") { inst.notes = v; }
-                st.persist_profiles();
+                let do_restart = json_bool_field(body, "restart").unwrap_or(false);
+                {
+                    let mut st = state.lock().unwrap();
+                    let Some(inst) = st.instances.get_mut(id) else {
+                        send_http(s, "404 Not Found", "application/json", br#"{"error":"unknown instance"}"#);
+                        return;
+                    };
+                    if let Some(v) = json_str_field(body, "label") { inst.label = v; }
+                    if let Some(v) = json_str_field(body, "proxy") { inst.proxy = v; }
+                    if let Some(v) = json_str_field(body, "extraArgs") { inst.extra_args = v; }
+                    if let Some(v) = json_bool_field(body, "autoRestart") { inst.auto_restart = v; }
+                    if let Some(v) = json_str_field(body, "notes") { inst.notes = v; }
+                    st.persist_profiles();
+                }
+                if do_restart {
+                    if let Err(e) = restart_instance(&state, id) {
+                        send_http(s, "500 Internal Server Error", "application/json", format!("{{\"error\":\"{}\"}}", json_escape(&e)).as_bytes());
+                        return;
+                    }
+                }
                 send_http(s, "200 OK", "application/json", br#"{"ok":true}"#);
+                return;
+            }
+
+            if method == "POST" && action == "restart" {
+                match restart_instance(&state, id) {
+                    Ok(()) => send_http(s, "200 OK", "application/json", br#"{"ok":true}"#),
+                    Err(e) => send_http(s, "500 Internal Server Error", "application/json", format!("{{\"error\":\"{}\"}}", json_escape(&e)).as_bytes()),
+                }
                 return;
             }
 
@@ -1038,6 +1098,8 @@ mod gui {
         Snapshot(String, u16),
         OpenLog(String),
         OpenFolder(String),
+        Restart(String),
+        Settings(String),
     }
 
     struct Ui {
@@ -1160,7 +1222,7 @@ mod gui {
         // Cards grid
         let pad = sc(20);
         let card_w = sc(264);
-        let card_h = sc(548);
+        let card_h = sc(586);
         let preview_h = sc(330);
         let cols = ((cw - pad) / (card_w + pad)).max(1);
         let rows = if snap.is_empty() { 0 } else { (snap.len() as i32 + cols - 1) / cols };
@@ -1239,8 +1301,8 @@ mod gui {
 
                 // Row 1: Pokaż/Ukryj | Stop
                 let mid = x + card_w / 2;
-                let r1y1 = y + card_h - sc(118);
-                let r1y2 = y + card_h - sc(86);
+                let r1y1 = y + card_h - sc(154);
+                let r1y2 = y + card_h - sc(122);
                 let toggle_rc = Rect { l: x + sc(10), t: r1y1, r: mid - sc(4), b: r1y2 };
                 let stop_rc = Rect { l: mid + sc(4), t: r1y1, r: x + card_w - sc(10), b: r1y2 };
                 fill_rect(hdc, &toggle_rc, COL_BTN); frame_rect(hdc, &toggle_rc, COL_BORDER);
@@ -1251,8 +1313,8 @@ mod gui {
                 u.hits.push((stop_rc, Hit::Stop(c.id.clone(), c.mcp_port)));
 
                 // Row 2: Klon (konto) | Klon (pełny)
-                let r2y1 = y + card_h - sc(80);
-                let r2y2 = y + card_h - sc(48);
+                let r2y1 = y + card_h - sc(116);
+                let r2y2 = y + card_h - sc(84);
                 let clone_p_rc = Rect { l: x + sc(10), t: r2y1, r: mid - sc(4), b: r2y2 };
                 let clone_f_rc = Rect { l: mid + sc(4), t: r2y1, r: x + card_w - sc(10), b: r2y2 };
                 fill_rect(hdc, &clone_p_rc, COL_BTN); frame_rect(hdc, &clone_p_rc, COL_BORDER);
@@ -1263,8 +1325,8 @@ mod gui {
                 u.hits.push((clone_f_rc, Hit::CloneFull(c.id.clone())));
 
                 // Row 3: Snap (N) | Log | Folder
-                let r3y1 = y + card_h - sc(42);
-                let r3y2 = y + card_h - sc(10);
+                let r3y1 = y + card_h - sc(78);
+                let r3y2 = y + card_h - sc(46);
                 let w3 = (card_w - sc(28)) / 3;
                 let snap_rc = Rect { l: x + sc(10), t: r3y1, r: x + sc(10) + w3, b: r3y2 };
                 let log_rc = Rect { l: snap_rc.r + sc(4), t: r3y1, r: snap_rc.r + sc(4) + w3, b: r3y2 };
@@ -1278,6 +1340,18 @@ mod gui {
                 u.hits.push((snap_rc, Hit::Snapshot(c.id.clone(), c.mcp_port)));
                 u.hits.push((log_rc, Hit::OpenLog(c.id.clone())));
                 u.hits.push((dir_rc, Hit::OpenFolder(c.id.clone())));
+
+                // Row 4: Restart | Ustawienia
+                let r4y1 = y + card_h - sc(40);
+                let r4y2 = y + card_h - sc(10);
+                let rest_rc = Rect { l: x + sc(10), t: r4y1, r: mid - sc(4), b: r4y2 };
+                let cfg_rc = Rect { l: mid + sc(4), t: r4y1, r: x + card_w - sc(10), b: r4y2 };
+                fill_rect(hdc, &rest_rc, COL_BTN); frame_rect(hdc, &rest_rc, COL_BORDER);
+                draw_text(hdc, u.font_small, COL_TEXT, "Restart", rest_rc, 0x25);
+                fill_rect(hdc, &cfg_rc, COL_BTN); frame_rect(hdc, &cfg_rc, COL_BORDER);
+                draw_text(hdc, u.font_small, COL_TEXT, "Ustawienia", cfg_rc, 0x25);
+                u.hits.push((rest_rc, Hit::Restart(c.id.clone())));
+                u.hits.push((cfg_rc, Hit::Settings(c.id.clone())));
             }
         }
 
@@ -1393,6 +1467,42 @@ mod gui {
                             if let Some(dp) = p.filter(|x| !x.starts_with('(')) {
                                 let _ = Command::new("explorer.exe").arg(dp).spawn();
                             }
+                        }
+                        Hit::Restart(id) => {
+                            std::thread::spawn(move || { let _ = restart_instance(&st, &id); });
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                        Hit::Settings(id) => {
+                            let (cfg_path, wd, url) = {
+                                let s = st.lock().unwrap();
+                                let wd = s.instances.get(&id).map(|i| i.auto_restart).unwrap_or(false);
+                                (s.data_root.join("instances.json"), wd, u.server_url.clone())
+                            };
+                            let m = CreatePopupMenu();
+                            AppendMenuW(m, 0, 1, wide("Edytuj ustawienia w WWW (formularz)").as_ptr());
+                            AppendMenuW(m, 0, 2, wide("Edytuj instances.json (Notatnik)").as_ptr());
+                            AppendMenuW(m, 0, 3, wide(if wd { "Wyłącz Watchdog (auto-restart)" } else { "Włącz Watchdog (auto-restart)" }).as_ptr());
+                            AppendMenuW(m, 0x800, 0, null());
+                            AppendMenuW(m, 0, 4, wide("Restartuj z nowymi flagami").as_ptr());
+                            let mut pt = Pt::default();
+                            GetCursorPos(&mut pt);
+                            SetForegroundWindow(hwnd);
+                            let choice = TrackPopupMenu(m, 0x128, pt.x, pt.y, 0, hwnd, 0);
+                            DestroyMenu(m);
+                            match choice {
+                                1 => { let _ = Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", &url]).spawn(); }
+                                2 => { let _ = Command::new("notepad.exe").arg(cfg_path).spawn(); }
+                                3 => {
+                                    let mut s = st.lock().unwrap();
+                                    if let Some(inst) = s.instances.get_mut(&id) {
+                                        inst.auto_restart = !inst.auto_restart;
+                                    }
+                                    s.persist_profiles();
+                                }
+                                4 => { std::thread::spawn(move || { let _ = restart_instance(&st, &id); }); }
+                                _ => {}
+                            }
+                            InvalidateRect(hwnd, null(), 0);
                         }
                         Hit::Snapshot(id, port) => {
                             let (root, dir) = {
