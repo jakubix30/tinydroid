@@ -720,6 +720,17 @@ mod gui {
         fn KillTimer(w: H, id: usize) -> i32;
         fn MessageBoxW(w: H, text: *const u16, cap: *const u16, ty: u32) -> i32;
         fn GetDpiForWindow(w: H) -> u32;
+        fn SetScrollInfo(w: H, bar: i32, info: *const ScrollInfo, redraw: i32) -> i32;
+    }
+    #[repr(C)]
+    struct ScrollInfo {
+        cb_size: u32,
+        f_mask: u32,
+        n_min: i32,
+        n_max: i32,
+        n_page: u32,
+        n_pos: i32,
+        n_track_pos: i32,
     }
     #[link(name = "gdi32")]
     extern "system" {
@@ -798,6 +809,9 @@ mod gui {
         bin_name: String,
         hits: Vec<(Rect, Hit)>,
         dpi: i32,
+        scroll_y: i32,
+        content_h: i32,
+        view_h: i32,
         font_title: H,
         font: H,
         font_bold: H,
@@ -920,6 +934,25 @@ mod gui {
         let card_h = sc(470);
         let preview_h = sc(330);
         let cols = ((cw - pad) / (card_w + pad)).max(1);
+        let rows = if snap.is_empty() { 0 } else { (snap.len() as i32 + cols - 1) / cols };
+        let content_h = if rows == 0 { 0 } else { pad + rows * (card_h + pad) };
+        let view_h = (ch - hdr_h).max(1);
+        let max_scroll = (content_h - view_h).max(0);
+        if u.scroll_y > max_scroll { u.scroll_y = max_scroll; }
+        if u.scroll_y < 0 { u.scroll_y = 0; }
+        u.content_h = content_h;
+        u.view_h = view_h;
+
+        let si = ScrollInfo {
+            cb_size: std::mem::size_of::<ScrollInfo>() as u32,
+            f_mask: 0x17, // SIF_ALL
+            n_min: 0,
+            n_max: content_h.max(1),
+            n_page: view_h as u32,
+            n_pos: u.scroll_y,
+            n_track_pos: 0,
+        };
+        SetScrollInfo(hwnd, 1 /* SB_VERT */, &si, 1);
 
         if snap.is_empty() {
             draw_text(
@@ -935,7 +968,10 @@ mod gui {
                 let col = (i as i32) % cols;
                 let row = (i as i32) / cols;
                 let x = pad + col * (card_w + pad);
-                let y = hdr_h + pad + row * (card_h + pad);
+                let y = hdr_h + pad + row * (card_h + pad) - u.scroll_y;
+                if y + card_h < hdr_h || y > ch {
+                    continue;
+                }
                 let card = Rect { l: x, t: y, r: x + card_w, b: y + card_h };
                 fill_rect(hdc, &card, COL_CARD);
                 frame_rect(hdc, &card, COL_BORDER);
@@ -1054,6 +1090,38 @@ mod gui {
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
+            0x020a => {
+                // WM_MOUSEWHEEL
+                let u = ui();
+                let delta = ((wparam >> 16) as i16) as i32;
+                let step = u.dpi.max(96) * 80 / 96;
+                let max_scroll = (u.content_h - u.view_h).max(0);
+                u.scroll_y = (u.scroll_y - delta.signum() * step).clamp(0, max_scroll);
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            0x0115 => {
+                // WM_VSCROLL
+                let u = ui();
+                let code = (wparam & 0xffff) as u32;
+                let max_scroll = (u.content_h - u.view_h).max(0);
+                let line = u.dpi.max(96) * 60 / 96;
+                let page = (u.view_h - line).max(line);
+                match code {
+                    0 => u.scroll_y = (u.scroll_y - line).max(0), // SB_LINEUP
+                    1 => u.scroll_y = (u.scroll_y + line).min(max_scroll), // SB_LINEDOWN
+                    2 => u.scroll_y = (u.scroll_y - page).max(0), // SB_PAGEUP
+                    3 => u.scroll_y = (u.scroll_y + page).min(max_scroll), // SB_PAGEDOWN
+                    4 | 5 => {
+                        // SB_THUMBPOSITION / SB_THUMBTRACK
+                        let pos = ((wparam >> 16) & 0xffff) as i32;
+                        u.scroll_y = pos.clamp(0, max_scroll);
+                    }
+                    _ => {}
+                }
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
             0x0202 => {
                 // WM_LBUTTONUP
                 let x = (lparam & 0xffff) as i16 as i32;
@@ -1163,7 +1231,7 @@ mod gui {
                 0,
                 cls.as_ptr(),
                 title.as_ptr(),
-                0x00cf_0000, // WS_OVERLAPPEDWINDOW
+                0x00cf_0000 | 0x0020_0000, // WS_OVERLAPPEDWINDOW | WS_VSCROLL
                 120,
                 80,
                 1140,
@@ -1185,6 +1253,9 @@ mod gui {
                 bin_name,
                 hits: vec![],
                 dpi,
+                scroll_y: 0,
+                content_h: 0,
+                view_h: 0,
                 font_title,
                 font,
                 font_bold,

@@ -1,0 +1,18 @@
+# Macro for Tinydroid Home -> Settings -> toggle FPS option -> screenshot
+# Resolution: 720x1280
+info
+# Tap Settings icon on the home screen (x=270, y=690)
+tap 270 690
+wait 1500
+info
+# Tap "60 FPS" radio option in Settings (approx x=640, y=600)
+tap 640 600
+wait 600
+# Tap "30 FPS" radio option (approx x=640, y=490)
+tap 640 490
+wait 600
+# Capture result
+shot settings_macro_{i}.png
+# Return to home screen
+home
+wait 800
