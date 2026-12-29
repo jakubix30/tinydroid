@@ -74,15 +74,16 @@ When running multiple instances simultaneously, give each instance its own data 
     tinydroid.exe --data D:\td\inst2 --adb 5557 --mcp 8089 --tray
 
 ### Shared system tray (`--tray`, Windows)
-- Starts hidden and keeps running fully in the background (MCP, ADB, macros, WebView).
+- Starts hidden and keeps running fully in the background (MCP, ADB, macros, WebView), trimming unused working-set RAM automatically when hidden.
 - Only **one** shared tray icon is created across all `--tray` instances (no duplicates).
-- Right-clicking the tray icon lists every running Tinydroid instance (`Show` / `Hide`), plus **Show All**, **Hide All**, and **Quit All**.
+- Right-clicking the tray icon opens a submenu for **each** running instance (`Show`/`Hide`, `Bring to Front`, `Hide to Tray`, `Quit Instance`), plus **Show All**, **Hide All**, and **Quit All**.
 - Clicking `X` on a `--tray` window hides it back to the tray.
 
-### Multi-instance Manager (`tools/manager/`)
-    $env:TINYDROID_BIN = "C:\path\to\tinydroid-v0.11.6.exe"
-    node tools/manager/server.mjs
-Open http://127.0.0.1:8090 to see live PNG previews, RAM/package info, start new `--tray` instances, and click any preview to pop its window out of the tray.
+### Multi-instance Manager (`tinydroid-manager.exe` / `tools/manager/`)
+- **Native lightweight Rust app (`tinydroid-manager.exe`, zero dependencies)** ships right next to `tinydroid-v<version>.exe` in the Windows ZIP, auto-detects it in the same folder, opens a clean app window AND serves the dashboard at `http://127.0.0.1:18080` (`--headless` for web-only).
+- Higher default port ranges: Manager `:18080`, MCP `:18100+`, ADB `:15555+` (still auto-discovers legacy `:8088–8099`).
+- Auto-refreshes live PNG previews with a single **Pokaż / Ukryj** toggle button and **Stop**.
+- Node.js fallback is still available at `tools/manager/server.mjs`.
 
 ### MCP integrations & macro bot
 

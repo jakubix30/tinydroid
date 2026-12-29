@@ -679,6 +679,7 @@ fn reveal() {
             if t.tray {
                 t.hidden = true;
                 ShowWindow(t.wnd, 0);
+                trim_ram();
             } else {
                 ShowWindow(t.wnd, 10);
                 SetForegroundWindow(t.wnd);
@@ -779,6 +780,12 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateMutexW(a: isize, own: i32, name: *const u16) -> H;
+    fn SetProcessWorkingSetSize(p: H, min: usize, max: usize) -> i32;
+}
+
+/// Ask Windows to trim unused pages from this background instance's working set.
+pub fn trim_ram() {
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); }
 }
 
 unsafe fn shell_notify(msg: u32, nid: *const NotifyIconDataW) -> i32 {
@@ -842,6 +849,7 @@ pub fn hide_window() {
     let t = s();
     t.hidden = true;
     unsafe { ShowWindow(t.wnd, 0); }
+    trim_ram();
 }
 
 pub fn is_hidden() -> bool { s().hidden }
@@ -879,32 +887,50 @@ unsafe fn tray_event(ev: u32) {
     let wins = all_windows();
     let m = CreatePopupMenu();
     for (i, (_, title, vis)) in wins.iter().enumerate() {
-        let label = format!("{} {} ({})", if *vis { "Hide" } else { "Show" }, title, i + 1);
-        AppendMenuW(m, 0, i + 1, wide(&label).as_ptr());
+        let sub = CreatePopupMenu();
+        let base = 10 + i * 4;
+        AppendMenuW(sub, 0, base, wide(if *vis { "Hide" } else { "Show" }).as_ptr());
+        AppendMenuW(sub, 0, base + 1, wide("Bring to Front").as_ptr());
+        AppendMenuW(sub, 0, base + 2, wide("Hide to Tray").as_ptr());
+        AppendMenuW(sub, 0x800, 0, std::ptr::null());
+        AppendMenuW(sub, 0, base + 3, wide("Quit Instance").as_ptr());
+        let label = format!("#{} {} [{}]", i + 1, title, if *vis { "visible" } else { "tray" });
+        AppendMenuW(m, 0x10, sub as usize, wide(&label).as_ptr());
     }
     if !wins.is_empty() { AppendMenuW(m, 0x800, 0, std::ptr::null()); }
-    AppendMenuW(m, 0, 1001, wide("Show All").as_ptr());
-    AppendMenuW(m, 0, 1002, wide("Hide All").as_ptr());
+    AppendMenuW(m, 0, 5001, wide("Show All").as_ptr());
+    AppendMenuW(m, 0, 5002, wide("Hide All").as_ptr());
     AppendMenuW(m, 0x800, 0, std::ptr::null());
-    AppendMenuW(m, 0, 1003, wide("Quit All").as_ptr());
+    AppendMenuW(m, 0, 5003, wide("Quit All").as_ptr());
     let mut p = Point { x: 0, y: 0 };
     GetCursorPos(&mut p);
     SetForegroundWindow(t.wnd);
     let choice = TrackPopupMenu(m, 0x128, p.x, p.y, 0, t.wnd, 0);
     DestroyMenu(m);
     match choice {
-        1001 => { for (w, _, _) in &wins { ShowWindow(*w, 9); SetForegroundWindow(*w); } t.hidden = false; }
-        1002 => { for (w, _, _) in &wins { ShowWindow(*w, 0); } t.hidden = true; }
-        1003 => { for (w, _, _) in &wins { PostMessageW(*w, TRAY_QUIT, 0, 0); } }
-        i if i >= 1 && (i as usize) <= wins.len() => {
-            let (w, _, vis) = wins[(i - 1) as usize];
-            if vis {
-                ShowWindow(w, 0);
-                if w == t.wnd { t.hidden = true; }
-            } else {
-                ShowWindow(w, 9);
-                SetForegroundWindow(w);
-                if w == t.wnd { t.hidden = false; }
+        5001 => { for (w, _, _) in &wins { ShowWindow(*w, 9); SetForegroundWindow(*w); } t.hidden = false; }
+        5002 => { for (w, _, _) in &wins { ShowWindow(*w, 0); } t.hidden = true; trim_ram(); }
+        5003 => { for (w, _, _) in &wins { PostMessageW(*w, TRAY_QUIT, 0, 0); } }
+        c if c >= 10 => {
+            let idx = ((c - 10) / 4) as usize;
+            let act = (c - 10) % 4;
+            if let Some(&(w, _, vis)) = wins.get(idx) {
+                match act {
+                    0 => {
+                        if vis {
+                            ShowWindow(w, 0);
+                            if w == t.wnd { t.hidden = true; trim_ram(); }
+                        } else {
+                            ShowWindow(w, 9);
+                            SetForegroundWindow(w);
+                            if w == t.wnd { t.hidden = false; }
+                        }
+                    }
+                    1 => { ShowWindow(w, 9); SetForegroundWindow(w); if w == t.wnd { t.hidden = false; } }
+                    2 => { ShowWindow(w, 0); if w == t.wnd { t.hidden = true; trim_ram(); } }
+                    3 => { PostMessageW(w, TRAY_QUIT, 0, 0); }
+                    _ => {}
+                }
             }
         }
         _ => {}

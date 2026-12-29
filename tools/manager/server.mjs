@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 /**
- * Tinydroid Multi-Instance Manager (zero external dependencies, Node.js >= 18).
- * Serves a lightweight dashboard on http://127.0.0.1:8090 with live previews,
- * RAM/FPS stats, and one-click Show / Hide / Stop / New Instance controls.
+ * Tinydroid Multi-Instance Manager (Node.js fallback, zero external dependencies).
+ * For the native lightweight version, use `tinydroid-manager.exe` (Rust).
  */
 import http from "node:http";
 import fs from "node:fs";
@@ -11,10 +10,35 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = parseInt(process.env.MANAGER_PORT || "8090", 10);
-const TINYDROID_BIN = process.env.TINYDROID_BIN || "tinydroid.exe";
-const DATA_ROOT = path.resolve(process.env.TINYDROID_DATA_ROOT || "./tinydroid-instances");
+const PORT = parseInt(process.env.MANAGER_PORT || "18080", 10);
+const MCP_START = 18100;
+const MCP_SCAN_RANGES = [[18100, 18140], [8088, 8099]];
+const ADB_START = 15555;
 const HTML = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+
+function detectTinydroidBin() {
+  if (process.env.TINYDROID_BIN && fs.existsSync(process.env.TINYDROID_BIN)) {
+    return path.resolve(process.env.TINYDROID_BIN);
+  }
+  const searchDirs = [process.cwd(), __dirname, path.resolve(__dirname, "..", "..")];
+  for (const dir of searchDirs) {
+    try {
+      const files = fs.readdirSync(dir);
+      if (files.includes("tinydroid.exe")) return path.join(dir, "tinydroid.exe");
+      const versioned = files
+        .filter((f) => /^tinydroid-v.+\.exe$/i.test(f))
+        .sort()
+        .reverse();
+      if (versioned.length) return path.join(dir, versioned[0]);
+    } catch {}
+  }
+  return "tinydroid.exe";
+}
+
+const TINYDROID_BIN = detectTinydroidBin();
+const DATA_ROOT = path.resolve(
+  process.env.TINYDROID_DATA_ROOT || path.join(path.dirname(TINYDROID_BIN), "instances")
+);
 
 /** @type {Map<string, { id: string, mcpPort: number, adbPort: number, dataDir: string, proc: import("node:child_process").ChildProcess | null, startedAt: string, external: boolean }>} */
 const instances = new Map();
@@ -52,7 +76,7 @@ async function mcpCall(mcpPort, name, args = {}, timeoutMs = 4000) {
 
 async function getHealth(mcpPort) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 1000);
+  const timer = setTimeout(() => controller.abort(), 250);
   try {
     const res = await fetch(`http://127.0.0.1:${mcpPort}/health`, { signal: controller.signal });
     if (!res.ok) return null;
@@ -65,35 +89,37 @@ async function getHealth(mcpPort) {
 }
 
 async function discoverExisting() {
-  // Automatically attach any already-running instances listening on MCP ports 8088..8099 (skip MANAGER_PORT)
   const knownPorts = new Set([...instances.values()].map((i) => i.mcpPort));
-  for (let p = 8088; p <= 8099; p++) {
-    if (p === PORT || knownPorts.has(p)) continue;
-    const h = await getHealth(p);
-    if (h?.ok && h.server === "tinydroid-native-mcp") {
-      const id = `mcp-${p}`;
-      if (!instances.has(id)) {
-        instances.set(id, {
-          id,
-          mcpPort: p,
-          adbPort: 0,
-          dataDir: "(external)",
-          proc: null,
-          startedAt: new Date().toISOString(),
-          external: true,
-        });
-      }
+  const candidates = [];
+  for (const [lo, hi] of MCP_SCAN_RANGES) {
+    for (let p = lo; p <= hi; p++) {
+      if (p !== PORT && !knownPorts.has(p)) candidates.push(p);
     }
   }
+  await Promise.all(
+    candidates.map(async (p) => {
+      const h = await getHealth(p);
+      if (h?.ok && h.server === "tinydroid-native-mcp") {
+        const id = `mcp-${p}`;
+        if (!instances.has(id)) {
+          instances.set(id, {
+            id,
+            mcpPort: p,
+            adbPort: 0,
+            dataDir: "(external)",
+            proc: null,
+            startedAt: new Date().toISOString(),
+            external: true,
+          });
+        }
+      }
+    })
+  );
 }
 
 function sendJson(res, code, data) {
-  const body = JSON.stringify(data);
-  res.writeHead(code, {
-    "Content-Type": "application/json",
-    "Cache-Control": "no-store",
-  });
-  res.end(body);
+  res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(JSON.stringify(data));
 }
 
 function readBody(req) {
@@ -128,11 +154,15 @@ const server = http.createServer(async (req, res) => {
         let info = null;
         let online = false;
         try {
-          const c = await mcpCall(inst.mcpPort, "get_screen_info", {}, 1500);
+          const c = await mcpCall(inst.mcpPort, "get_screen_info", {}, 1200);
           info = JSON.parse(c[0]?.text || "null");
           online = true;
         } catch {
           online = false;
+        }
+        if (!online && inst.external) {
+          instances.delete(inst.id);
+          continue;
         }
         out.push({
           id: inst.id,
@@ -150,26 +180,10 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && p === "/api/instances") {
       const body = await readBody(req);
-      if (body.attachPort) {
-        const mcpPort = parseInt(body.attachPort, 10);
-        const id = body.id || `mcp-${mcpPort}`;
-        instances.set(id, {
-          id,
-          mcpPort,
-          adbPort: parseInt(body.adbPort || "0", 10) || 0,
-          dataDir: "(external)",
-          proc: null,
-          startedAt: new Date().toISOString(),
-          external: true,
-        });
-        sendJson(res, 201, { id, mcpPort });
-        return;
-      }
-
       const usedMcp = new Set([...instances.values()].map((i) => i.mcpPort));
       const usedAdb = new Set([...instances.values()].map((i) => i.adbPort).filter(Boolean));
-      const mcpPort = parseInt(body.mcpPort, 10) || nextFreePort(usedMcp, 8088, 1);
-      const adbPort = parseInt(body.adbPort, 10) || nextFreePort(usedAdb, 5555, 2);
+      const mcpPort = parseInt(body.mcpPort, 10) || nextFreePort(usedMcp, MCP_START, 1);
+      const adbPort = parseInt(body.adbPort, 10) || nextFreePort(usedAdb, ADB_START, 2);
       const id = (body.id || `inst-${mcpPort}`).replace(/[^a-zA-Z0-9_-]/g, "_");
       if (instances.has(id)) {
         sendJson(res, 409, { error: `instance ${id} already exists` });
@@ -197,7 +211,6 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 404, { error: "unknown instance" });
         return;
       }
-
       if (req.method === "GET" && action === "preview.png") {
         const content = await mcpCall(inst.mcpPort, "screenshot", {}, 4000);
         const img = content.find((c) => c.type === "image");
@@ -210,19 +223,8 @@ const server = http.createServer(async (req, res) => {
         res.end(buf);
         return;
       }
-
-      if (req.method === "POST" && action === "show") {
-        await mcpCall(inst.mcpPort, "show_window");
-        sendJson(res, 200, { ok: true });
-        return;
-      }
-      if (req.method === "POST" && action === "hide") {
-        await mcpCall(inst.mcpPort, "hide_window");
-        sendJson(res, 200, { ok: true });
-        return;
-      }
-      if (req.method === "POST" && action === "toggle") {
-        await mcpCall(inst.mcpPort, "toggle_window");
+      if (req.method === "POST" && (action === "show" || action === "hide" || action === "toggle")) {
+        await mcpCall(inst.mcpPort, `${action}_window`);
         sendJson(res, 200, { ok: true });
         return;
       }
