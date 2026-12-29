@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "host", "web", "manager"]
+members = ["core", "host", "web", "manager", "macro"]
 default-members = ["core", "host"]
 resolver = "2"
 

@@ -19,12 +19,13 @@ unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_TARGET_X86_6
 # (messages about faults name the file, but not where the libraries lie on the machine that builds)
 cargo zigbuild --release -p tinydroid --no-default-features --target x86_64-pc-windows-gnu --config "target.x86_64-pc-windows-gnu.rustflags=['--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo']"
 cargo zigbuild --release -p tinydroid-manager --target x86_64-pc-windows-gnu --config "target.x86_64-pc-windows-gnu.rustflags=['--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo']"
+cargo zigbuild --release -p tinydroid-macro --target x86_64-pc-windows-gnu --config "target.x86_64-pc-windows-gnu.rustflags=['--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo']"
 python3 -c 'import sys, struct; b = open(sys.argv[1], "rb").read(4096); o = struct.unpack_from("<I", b, 60)[0] + 24; n = struct.unpack_from("<Q", b, o + 72)[0]; n == 16 << 20 or sys.exit(f"the main thread has a stack of {n} bytes: the flags of .cargo/config.toml are missing")' target/x86_64-pc-windows-gnu/release/tinydroid.exe
 mkdir -p $D/image $S
 # Windows gives symbolic links only to administrators: a list of them instead
 (cd $I && find . -type l -printf '/%P\t%l\n') > $D/image/links.txt
 (cd $I && find . -type f -print0 | tar -cf - --null -T -) | tar -C $D/image -xf -
-cp target/x86_64-pc-windows-gnu/release/tinydroid.exe $D/$E; cp target/x86_64-pc-windows-gnu/release/tinydroid-manager.exe $D/tinydroid-manager.exe; cp NOTICE $D/NOTICE.txt; cp LICENSE $D/LICENSE.txt
+cp target/x86_64-pc-windows-gnu/release/tinydroid.exe $D/$E; cp target/x86_64-pc-windows-gnu/release/tinydroid-manager.exe $D/tinydroid-manager.exe; cp target/x86_64-pc-windows-gnu/release/tinydroid-macro.exe $D/tinydroid-macro.exe; mkdir -p $D/macros; cp tools/mcp-native/*.macro $D/macros/ 2>/dev/null || true; cp NOTICE $D/NOTICE.txt; cp LICENSE $D/LICENSE.txt
 sed "s/tinydroid\.exe/$E/g; s/\$/\r/" host/win/README.txt > $D/README.txt; sed 's/$/\r/' host/win/Check.cmd > $D/Check.cmd
 cp target/tinydroid.dex $D/image/system/framework/; mkdir -p $D/image/system/app; cp target/home.apk $D/image/system/app/; cp java/icu/translit66l.dat $D/image/$I18N/; python3 -B tools/words.py $D/image
 # (an image that java.sh has not seen)
